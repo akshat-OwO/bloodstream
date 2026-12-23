@@ -1,0 +1,30 @@
+namespace tailscale
+
+@derive(Eq, Show, std.Json)
+pub struct PeerDevice {
+    pub node_id: str,
+    pub node_key: str,
+    pub host_name: str,
+    pub dns_name: str,
+    pub os: str,
+    pub tailnet_ip: str,
+    pub online: bool,
+    pub direct: bool,
+    pub relay: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocalStatus {
+    pub backend_state: str,
+    pub self_node: PeerDevice,
+    pub peers: Vec<PeerDevice>,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    NotFound { detail: str },
+    Transport { detail: str },
+    HttpStatus { status: u16, detail: str },
+    BadResponse { detail: str },
+    AuthMissing { detail: str },
+}

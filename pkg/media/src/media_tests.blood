@@ -1,0 +1,56 @@
+namespace media
+
+fn make_gradient(w: u32, h: u32) -> FrameBuffer {
+    let px = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            px.push(((x * 7) % 256).to_u8())
+            px.push(((y * 5) % 256).to_u8())
+            px.push((((x + y) * 3) % 256).to_u8())
+            px.push(255u8)
+        }
+    }
+    FrameBuffer { w, h, rgba: move px }
+}
+
+test "PNG and QOI encode/decode lossless round-trip" {
+    let fb = make_gradient(64, 48)
+    let (pw, ph, png_bytes) = encode_frame(fb, protocol.CodecKind.Png, 80, 0)?
+    assert pw == 64 && ph == 48
+    let dec_png = decode_frame(png_bytes)?
+    assert dec_png.w == 64 && dec_png.h == 48
+    assert dec_png.rgba == fb.rgba
+
+    let (qw, qh, qoi_bytes) = encode_frame(fb, protocol.CodecKind.QoiTile, 80, 0)?
+    assert qw == 64 && qh == 48
+    let dec_qoi = decode_frame(qoi_bytes)?
+    assert dec_qoi.rgba == fb.rgba
+}
+
+test "JPEG 4:4:4 adaptive scaling and dirty tile diffing" {
+    let fb1 = make_gradient(128, 128)
+    let (jw, jh, jpg) = encode_frame(fb1, protocol.CodecKind.Jpeg444, 75, 64)?
+    assert jw == 64 && jh == 64
+    assert jpg.len() > 100
+    let dec = decode_frame(jpg)?
+    assert dec.w == 64 && dec.h == 64
+
+    // Modify one pixel inside tile (1, 1) -> only 1 dirty tile detected
+    let fb2 = FrameBuffer { w: fb1.w, h: fb1.h, rgba: fb1.rgba.clone() }
+    let idx: u64 = (70u64 * 128 + 70) * 4
+    fb2.rgba[idx] = fb2.rgba[idx] ^ 255u8
+
+    let dirty = diff_dirty_tiles(fb1, fb2)?
+    assert dirty.len() == 1
+    assert dirty[0] == DirtyRect { x: 64, y: 64, w: 64, h: 64 }
+    assert frame_hash_fnv1a(fb1.rgba) != frame_hash_fnv1a(fb2.rgba)
+}
+
+test "BGRA to RGBA conversion and crop" {
+    let bgra: Vec<u8> = [10u8, 20u8, 30u8, 0u8, 40u8, 50u8, 60u8, 0u8]
+    let fb = bgra_to_rgba(bgra, 2, 1)?
+    assert fb.rgba[0] == 30u8 && fb.rgba[1] == 20u8 && fb.rgba[2] == 10u8 && fb.rgba[3] == 255u8
+    let cropped = fb.crop(1, 0, 1, 1)?
+    assert cropped.w == 1 && cropped.h == 1
+    assert cropped.rgba[0] == 60u8
+}

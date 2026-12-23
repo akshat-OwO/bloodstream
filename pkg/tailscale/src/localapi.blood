@@ -1,0 +1,182 @@
+namespace tailscale
+
+extern service PosixLocal {
+    fn readlink(path: std.ffi.CStr, @ptr mut buf: [u8], buflen: u64) -> i64 = "readlink";
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket";
+    fn connect(fd: i32, @ptr addr: [u8], addrlen: u32) -> i32 = "connect";
+    fn write(fd: i32, @ptr buf: [u8], count: u64) -> i64 = "write";
+    fn read(fd: i32, @ptr mut buf: [u8], count: u64) -> i64 = "read";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+pub const LINUX_SOCKET_PATH: str = "/run/tailscale/tailscaled.sock"
+pub const MACOS_PORT_LINK: str = "/Library/Tailscale/ipnport"
+
+pub service LocalApi {
+    fn status() -> LocalStatus fails { Error };
+    fn whois(addr: str) -> security.TailnetIdentity fails { Error };
+}
+
+fn read_symlink_target(path: str) -> str needs { PosixLocal } fails { Error } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail Error.NotFound { detail: "invalid symlink path" },
+        }
+        let buf: [u8; 256] = [0u8; 256]
+        let n = PosixLocal.readlink(cpath, mut buf, 256)
+        if n <= 0 {
+            fail Error.NotFound { detail: "could not readlink $path" }
+        }
+        let len = n.to_u64()
+        let out = std.text.from_utf8_slice(buf[0..len]) catch {
+            std.Malformed { .. } => fail Error.BadResponse { detail: "non-utf8 symlink target" },
+        }
+        out
+    }
+}
+
+fn build_sockaddr_un(path: str) -> (Vec<u8>, u32) fails { Error } {
+    if path.len() >= 104 {
+        fail Error.Transport { detail: "unix socket path too long" }
+    }
+    let buf = Vec.with_capacity<u8>(110)
+    for _i in 0..110 { buf.push(0u8) }
+    if std.os.target() == std.os.Os.MacOs {
+        buf[0] = (2 + path.len() + 1).to_u8()
+        buf[1] = 1 // AF_UNIX
+    } else {
+        buf[0] = 1 // AF_UNIX low byte (u16 LE)
+        buf[1] = 0
+    }
+    for i in 0..path.len() {
+        buf[2 + i] = path.byte(i)
+    }
+    let total_len: u32 = (2 + path.len() + 1).to_u32()
+    (move buf, total_len)
+}
+
+fn unix_http_get(sock_path: str, req_bytes: [u8]) -> Vec<u8> needs { PosixLocal } fails { Error } {
+    let fd = PosixLocal.socket(1, 1, 0) // AF_UNIX, SOCK_STREAM
+    if fd < 0 {
+        fail Error.Transport { detail: "socket(AF_UNIX) failed" }
+    }
+    defer { let _ = PosixLocal.close(fd) }
+
+    let (addr, addrlen) = build_sockaddr_un(sock_path)?
+    if PosixLocal.connect(fd, addr, addrlen) < 0 {
+        fail Error.Transport { detail: "connect($sock_path) failed" }
+    }
+
+    let sent: u64 = 0
+    while sent < req_bytes.len() {
+        let rem = req_bytes[sent..req_bytes.len()]
+        let n = PosixLocal.write(fd, rem, rem.len())
+        if n <= 0 {
+            fail Error.Transport { detail: "write to tailscaled.sock failed" }
+        }
+        sent += n.to_u64()
+    }
+
+    let out = Vec.new<u8>()
+    let chunk: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = PosixLocal.read(fd, mut chunk, 4096)
+        if n < 0 {
+            fail Error.Transport { detail: "read from tailscaled.sock failed" }
+        }
+        if n == 0 {
+            break ()
+        }
+        let got = n.to_u64()
+        if out.len() + got > MAX_LOCALAPI_BODY {
+            fail Error.BadResponse { detail: "localapi response exceeded limit" }
+        }
+        for i in 0..got {
+            out.push(chunk[i])
+        }
+    }
+    out
+}
+
+fn tcp_local_get(
+    port: u16,
+    req_bytes: [u8],
+) -> Vec<u8> needs { std.sys.Net } fails { Error } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        std.sys.IoError { .. } => fail Error.Transport { detail: "connect 127.0.0.1:$port failed" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    std.sys.Net.send(fd, req_bytes) catch {
+        std.sys.IoError { .. } => fail Error.Transport { detail: "send to localapi TCP failed" },
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 8192) catch {
+            std.sys.IoError { .. } => fail Error.Transport { detail: "recv from localapi TCP failed" },
+        }
+        if got == 0 { break () }
+        if buf.len() > MAX_LOCALAPI_BODY {
+            fail Error.BadResponse { detail: "localapi TCP response exceeded limit" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn fetch_localapi(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Net, PosixLocal } fails { Error } {
+    let raw = if std.os.target() == std.os.Os.MacOs {
+        let port_str = read_symlink_target(MACOS_PORT_LINK)?
+        let port_u64 = std.num.parse_u64(port_str.trim()) catch {
+            std.Malformed { .. } => fail Error.BadResponse { detail: "bad ipnport symlink" },
+            std.Overflow { .. } => fail Error.BadResponse { detail: "ipnport overflow" },
+        }
+        let port = port_u64.to_u16()
+        let proof_path = "/Library/Tailscale/sameuserproof-$port"
+        let tok_raw = std.sys.Fs.read_text(proof_path) catch {
+            std.sys.IoError { .. } => fail Error.AuthMissing { detail: "cannot read $proof_path" },
+            std.Malformed { .. } => fail Error.AuthMissing { detail: "invalid utf8 in $proof_path" },
+        }
+        let tok = tok_raw.trim()
+        let req = build_get_request(path, "127.0.0.1:$port", .Some(tok))
+        tcp_local_get(port, req)?
+    } else {
+        let req = build_get_request(path, "local-tailscaled.sock", .None)
+        unix_http_get(LINUX_SOCKET_PATH, req)?
+    }
+
+    let resp = parse_http_response(raw)?
+    if resp.status != 200 {
+        fail Error.HttpStatus { status: resp.status, detail: "localapi $path returned HTTP ${resp.status}" }
+    }
+    resp.body
+}
+
+pub layer Live: LocalApi needs { std.sys.Fs, std.sys.Net, PosixLocal } {
+    fn status() -> LocalStatus fails { Error } {
+        let body = fetch_localapi("/localapi/v0/status")?
+        parse_status_json(body)?
+    }
+
+    fn whois(addr: str) -> security.TailnetIdentity fails { Error } {
+        let body = fetch_localapi("/localapi/v0/whois?addr=$addr")?
+        parse_whois_json(body)?
+    }
+}
+
+pub fn resolve_peer_ip(status: LocalStatus, query: str) -> Option<PeerDevice> {
+    let q = query.trim()
+    for i in 0..status.peers.len() {
+        let p = status.peers.get_view(i)
+        let .Some(dev) = p else { continue }
+        if dev.tailnet_ip == q || dev.host_name == q || dev.dns_name == q || dev.dns_name == "$q." {
+            return .Some(dev.to_owned())
+        }
+        let short_dns = dev.dns_name.split(".")[0]
+        if !short_dns.is_empty() && short_dns == q {
+            return .Some(dev.to_owned())
+        }
+    }
+    .None
+}

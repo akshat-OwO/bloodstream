@@ -1,0 +1,141 @@
+namespace tailscale
+
+pub const MAX_LOCALAPI_BODY: u64 = 4194304
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+pub fn build_get_request(path: str, host: str, basic_token: Option<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GET ")
+    b.push_str(path)
+    b.push_str(" HTTP/1.1\r\nHost: ")
+    b.push_str(host)
+    b.push_str("\r\nSec-Tailscale: localapi\r\nConnection: close\r\n")
+    if basic_token is .Some(tok) {
+        let raw = ":$tok"
+        let enc = std.enc.base64_str(raw, std.enc.Base64.Standard)
+        b.push_str("Authorization: Basic ")
+        b.push_str(enc)
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 { return .None }
+    for i in 0..(raw.len() - 3) {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn decode_chunked(raw: [u8]) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    let pos: u64 = 0
+    loop {
+        if pos >= raw.len() { break () }
+        let line_end = find_crlf(raw, pos)
+        let .Some(le) = line_end else {
+            fail Error.BadResponse { detail: "missing chunk size CRLF" }
+        }
+        let size_str = std.text.from_utf8_slice(raw[pos..le]) catch {
+            std.Malformed { .. } => fail Error.BadResponse { detail: "non-utf8 chunk header" },
+        }
+        let clean = size_str.split(";")[0].trim()
+        let chunk_len = parse_hex_u64(clean)?
+        pos = le + 2
+        if chunk_len == 0 {
+            break ()
+        }
+        if out.len() + chunk_len > MAX_LOCALAPI_BODY {
+            fail Error.BadResponse { detail: "localapi chunked response too large" }
+        }
+        if pos + chunk_len > raw.len() {
+            fail Error.BadResponse { detail: "truncated chunk payload" }
+        }
+        for i in 0..chunk_len {
+            out.push(raw[pos + i])
+        }
+        pos += chunk_len
+        if pos + 2 <= raw.len() && raw[pos] == 13 && raw[pos + 1] == 10 {
+            pos += 2
+        }
+    }
+    out
+}
+
+fn find_crlf(raw: [u8], start: u64) -> Option<u64> {
+    if start + 1 >= raw.len() { return .None }
+    for i in start..(raw.len() - 1) {
+        if raw[i] == 13 && raw[i + 1] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn parse_hex_u64(s: str) -> u64 fails { Error } {
+    if s.is_empty() {
+        fail Error.BadResponse { detail: "empty hex chunk size" }
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        let digit: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a').to_u64() + 10
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A').to_u64() + 10
+        } else {
+            fail Error.BadResponse { detail: "invalid hex digit in chunk size" }
+        }
+        acc = acc * 16 + digit
+    }
+    acc
+}
+
+pub fn parse_http_response(raw: [u8]) -> HttpResponse fails { Error } {
+    let .Some(hend) = find_header_end(raw) else {
+        fail Error.BadResponse { detail: "missing HTTP header terminator" }
+    }
+    let head_str = std.text.from_utf8_slice(raw[0..hend]) catch {
+        std.Malformed { .. } => fail Error.BadResponse { detail: "invalid UTF-8 in HTTP headers" },
+    }
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        fail Error.BadResponse { detail: "empty HTTP status line" }
+    }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2 {
+        fail Error.BadResponse { detail: "malformed HTTP status line" }
+    }
+    let status = std.num.parse_u64(status_parts[1]) catch {
+        std.Malformed { .. } => fail Error.BadResponse { detail: "bad HTTP status code" },
+        std.Overflow { .. } => fail Error.BadResponse { detail: "HTTP status overflow" },
+    }
+    let is_chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.starts_with("Transfer-Encoding:") || line.starts_with("transfer-encoding:") {
+            if line.contains("chunked") {
+                is_chunked = true
+            }
+        }
+    }
+    let body_slice = raw[(hend + 4)..raw.len()]
+    let body = if is_chunked {
+        decode_chunked(body_slice)?
+    } else {
+        let out = Vec.with_capacity<u8>(body_slice.len())
+        for b in body_slice { out.push(b) }
+        out
+    }
+    HttpResponse { status: status.to_u16(), body: move body }
+}

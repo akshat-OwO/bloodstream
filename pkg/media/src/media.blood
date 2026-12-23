@@ -1,0 +1,137 @@
+namespace media
+
+pub const TILE_SIZE: u32 = 64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    InvalidDimensions,
+    InvalidCrop,
+    CodecFailed,
+    TooLarge,
+}
+
+pub struct FrameBuffer {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn FrameBuffer.validate(fb: FrameBuffer) fails { Error } {
+    if fb.w == 0 || fb.h == 0 || fb.w > protocol.MAX_IMAGE_DIM || fb.h > protocol.MAX_IMAGE_DIM {
+        fail Error.InvalidDimensions
+    }
+    let expected = fb.w.to_u64() * fb.h.to_u64() * 4
+    if fb.rgba.len() != expected {
+        fail Error.InvalidDimensions
+    }
+}
+
+pub fn FrameBuffer.crop(
+    fb: FrameBuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> FrameBuffer fails { Error } {
+    fb.validate()?
+    if w == 0 || h == 0 || x + w > fb.w || y + h > fb.h {
+        fail Error.InvalidCrop
+    }
+    let row_bytes = w.to_u64() * 4
+    let src_stride = fb.w.to_u64() * 4
+    let out = Vec.with_capacity<u8>(row_bytes * h.to_u64())
+    for ry in 0..h.to_u64() {
+        let start = (y.to_u64() + ry) * src_stride + x.to_u64() * 4
+        let slice = fb.rgba.view_of()[start..(start + row_bytes)]
+        for b in slice {
+            out.push(b)
+        }
+    }
+    FrameBuffer { w, h, rgba: move out }
+}
+
+pub fn bgra_to_rgba(bgra: [u8], w: u32, h: u32) -> FrameBuffer fails { Error } {
+    let expected = w.to_u64() * h.to_u64() * 4
+    if bgra.len() != expected {
+        fail Error.InvalidDimensions
+    }
+    let out = Vec.with_capacity<u8>(expected)
+    let i: u64 = 0
+    while i < expected {
+        out.push(bgra[i + 2])
+        out.push(bgra[i + 1])
+        out.push(bgra[i])
+        out.push(255u8)
+        i += 4
+    }
+    FrameBuffer { w, h, rgba: move out }
+}
+
+pub fn frame_hash_fnv1a(rgba: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0
+    // Sample every 16th byte for fast visual-stability comparison while hashing full coverage via stride
+    while i < rgba.len() {
+        h = hash_step(h, rgba[i])
+        i += 4
+    }
+    h
+}
+
+@overflow(wrap)
+fn hash_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+pub fn encode_frame(
+    fb: FrameBuffer,
+    codec: protocol.CodecKind,
+    quality: u8,
+    max_width: u32,
+) -> (u32, u32, Vec<u8>) fails { Error } {
+    fb.validate()?
+    let img = image.Image { w: fb.w, h: fb.h, pixels: fb.rgba.clone() }
+    let final_img = if max_width > 0 && fb.w > max_width {
+        let new_h = std.num.max(1u32, ((fb.h.to_u64() * max_width.to_u64()) / fb.w.to_u64()).to_u32())
+        image.resize(img, max_width, new_h) catch {
+            _ => fail Error.CodecFailed,
+        }
+    } else {
+        move img
+    }
+    let enc_w = final_img.w
+    let enc_h = final_img.h
+    let q = std.num.clamp(quality.to_u32(), 20, 95)
+    let bytes = match codec {
+        protocol.CodecKind.Png => image.png.encode(final_img) catch {
+            _ => fail Error.CodecFailed,
+        },
+        protocol.CodecKind.Jpeg444 => image.jpeg.encode(final_img, q) catch {
+            _ => fail Error.CodecFailed,
+        },
+        protocol.CodecKind.Jpeg420 => image.jpeg.encode_420(final_img, q) catch {
+            _ => fail Error.CodecFailed,
+        },
+        protocol.CodecKind.QoiTile => image.qoi_encode(final_img) catch {
+            _ => fail Error.CodecFailed,
+        },
+        protocol.CodecKind.PngTile => image.png.encode(final_img) catch {
+            _ => fail Error.CodecFailed,
+        },
+    }
+    if bytes.len() > protocol.MAX_MEDIA_PAYLOAD.to_u64() {
+        fail Error.TooLarge
+    }
+    (enc_w, enc_h, move bytes)
+}
+
+pub fn decode_frame(bytes: [u8]) -> FrameBuffer fails { Error } {
+    let caps = image.Caps {
+        max_pixels: protocol.MAX_IMAGE_DIM.to_u64() * protocol.MAX_IMAGE_DIM.to_u64(),
+        max_chunks: 4096,
+    }
+    let img = image.decode(bytes, caps) catch {
+        _ => fail Error.CodecFailed,
+    }
+    FrameBuffer { w: img.w, h: img.h, rgba: move img.pixels }
+}

@@ -1,0 +1,82 @@
+namespace tailscale
+
+test "http request formatting and chunked response parsing" {
+    let req = build_get_request("/localapi/v0/status", "127.0.0.1:49802", .Some("secret"))
+    let req_str = std.text.from_utf8(req)?
+    assert req_str.contains("GET /localapi/v0/status HTTP/1.1\r\n")
+    assert req_str.contains("Sec-Tailscale: localapi\r\n")
+    assert req_str.contains("Authorization: Basic ")
+
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let resp = parse_http_response(chunked)?
+    assert resp.status == 200
+    assert std.text.from_utf8(resp.body)? == "hello world"
+}
+
+test "parse real tailscale status and whois payloads" {
+    let whois_raw = """
+{
+  "Node": {
+    "ID": 8219230112282792,
+    "StableID": "njkHbnEWB721CNTRL",
+    "Name": "elitebook.alai-discus.ts.net.",
+    "User": 18292232236861,
+    "Key": "nodekey:eedddb4f",
+    "Addresses": ["100.72.199.85/32", "fd7a:115c::1/128"]
+  }
+}
+"""
+    let id = parse_whois_json(whois_raw)?
+    assert id.node_id == "njkHbnEWB721CNTRL"
+    assert id.node_key == "nodekey:eedddb4f"
+    assert id.tailnet_ip == "100.72.199.85"
+    assert !id.tagged
+
+    let status_raw = """
+{
+  "BackendState": "Running",
+  "Self": {
+    "ID": "ndyV1YERw511CNTRL",
+    "PublicKey": "nodekey:3320",
+    "HostName": "air",
+    "DNSName": "air.alai-discus.ts.net.",
+    "OS": "macOS",
+    "TailscaleIPs": ["100.90.24.19"],
+    "Online": true,
+    "CurAddr": "",
+    "Relay": ""
+  },
+  "Peer": {
+    "nodekey:eedddb4f": {
+      "ID": "njkHbnEWB721CNTRL",
+      "PublicKey": "nodekey:eedddb4f",
+      "HostName": "elitebook",
+      "DNSName": "elitebook.alai-discus.ts.net.",
+      "OS": "linux",
+      "TailscaleIPs": ["100.72.199.85"],
+      "Online": true,
+      "CurAddr": "192.168.1.12:41641",
+      "Relay": "bom"
+    }
+  }
+}
+"""
+    let st = parse_status_json(status_raw)?
+    assert st.backend_state == "Running"
+    assert st.self_node.host_name == "air"
+    assert st.peers.len() == 1
+    let found = resolve_peer_ip(st, "elitebook")
+    assert found is .Some(PeerDevice { tailnet_ip: "100.72.199.85", direct: true, .. })
+}
+
+test "phase 0 gate G0.2: live local tailscale status and whois on this host" {
+    provide { std.sys.Host, Live } {
+        let st = LocalApi.status()?
+        assert st.backend_state == "Running"
+        assert security.is_tailnet_ipv4(st.self_node.tailnet_ip)
+        let self_addr = "${st.self_node.tailnet_ip}:1"
+        let who = LocalApi.whois(self_addr)?
+        assert !who.node_id.is_empty()
+        assert !who.node_key.is_empty()
+    }
+}

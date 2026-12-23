@@ -1,0 +1,141 @@
+namespace tailscale
+
+fn first_ipv4_from_array(c: std.json.Cursor) -> str {
+    let cur = c
+    loop {
+        let item = cur.next_elem() catch { std.json.Bad { .. } => return "" }
+        let .Some(el) = item else { break () }
+        let s = el.as_str() catch { std.json.Bad { .. } => continue }
+        let ip = s.split("/")[0]
+        if security.is_tailnet_ipv4(ip) {
+            return ip.clone()
+        }
+    }
+    ""
+}
+
+fn opt_str_field(c: std.json.Cursor, key: str) -> str fails { Error } {
+    c.str_or(key, "") catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed field $key" },
+    }
+}
+
+fn opt_bool_field(c: std.json.Cursor, key: str) -> bool fails { Error } {
+    c.bool_or(key, false) catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed bool field $key" },
+    }
+}
+
+fn parse_peer_node(c: std.json.Cursor) -> PeerDevice fails { Error } {
+    let node_id = opt_str_field(c, "ID")?
+    let node_key = opt_str_field(c, "PublicKey")?
+    let host_name = opt_str_field(c, "HostName")?
+    let dns_name = opt_str_field(c, "DNSName")?
+    let os = opt_str_field(c, "OS")?
+    let online = opt_bool_field(c, "Online")?
+    let relay = opt_str_field(c, "Relay")?
+    let cur_addr = opt_str_field(c, "CurAddr")?
+    let direct = !cur_addr.is_empty()
+
+    let ip = ""
+    let ips_opt = c.opt_field("TailscaleIPs") catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed TailscaleIPs" },
+    }
+    if ips_opt is .Some(ips_c) {
+        ip = first_ipv4_from_array(ips_c)
+    }
+
+    PeerDevice {
+        node_id,
+        node_key,
+        host_name,
+        dns_name,
+        os,
+        tailnet_ip: ip,
+        online,
+        direct,
+        relay,
+    }
+}
+
+pub fn parse_status_json(raw: [u8]) -> LocalStatus fails { Error } {
+    let root = std.json.Cursor.new(raw)
+    let backend_state = opt_str_field(root, "BackendState")?
+    let self_cur = root.field("Self") catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "missing Self in status JSON" },
+    }
+    let self_node = parse_peer_node(self_cur)?
+
+    let peers = Vec.new<PeerDevice>()
+    let peers_opt = root.opt_field("Peer") catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed Peer map" },
+    }
+    if peers_opt is .Some(pcur) {
+        let iter = pcur
+        loop {
+            let f_opt = iter.next_field() catch {
+                std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed Peer entry" },
+            }
+            let .Some(f) = f_opt else { break () }
+            let dev = parse_peer_node(f.value)?
+            peers.push(move dev)
+        }
+    }
+    LocalStatus { backend_state, self_node, peers: move peers }
+}
+
+pub fn parse_whois_json(raw: [u8]) -> security.TailnetIdentity fails { Error } {
+    let root = std.json.Cursor.new(raw)
+    let node = root.field("Node") catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "missing Node in whois JSON" },
+    }
+    let stable_id = opt_str_field(node, "StableID")?
+    let node_id = if !stable_id.is_empty() {
+        stable_id
+    } else {
+        let num_id = node.u64_or("ID", 0) catch {
+            std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed Node.ID" },
+        }
+        if num_id == 0 { "" } else { "$num_id" }
+    }
+    let node_key = opt_str_field(node, "Key")?
+    let dns_name = opt_str_field(node, "Name")?
+    let user_num = node.u64_or("User", 0) catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed Node.User" },
+    }
+    let user_id = if user_num == 0 { "" } else { "$user_num" }
+
+    let ip = ""
+    let addrs_opt = node.opt_field("Addresses") catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed Node.Addresses" },
+    }
+    if addrs_opt is .Some(ac) {
+        ip = first_ipv4_from_array(ac)
+    }
+
+    let tagged = false
+    let tags_opt = node.opt_field("Tags") catch {
+        std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed Node.Tags" },
+    }
+    if tags_opt is .Some(tc) {
+        let first = tc.next_elem() catch {
+            std.json.Bad { .. } => fail Error.BadResponse { detail: "malformed Node.Tags entry" },
+        }
+        if first.is_some() {
+            tagged = true
+        }
+    }
+
+    if node_id.is_empty() || node_key.is_empty() {
+        fail Error.BadResponse { detail: "whois returned incomplete node identity" }
+    }
+
+    security.TailnetIdentity {
+        node_id,
+        node_key,
+        dns_name,
+        user_id,
+        tailnet_ip: ip,
+        tagged,
+    }
+}

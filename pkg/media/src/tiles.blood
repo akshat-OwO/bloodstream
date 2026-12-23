@@ -1,0 +1,58 @@
+namespace media
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Computes dirty tile rectangles between `prev` and `next` RGBA8 buffers of identical dimensions.
+/// Returns a list of changed `TILE_SIZE x TILE_SIZE` (clamped at edges) tiles for incremental streaming.
+pub fn diff_dirty_tiles(prev: FrameBuffer, next: FrameBuffer) -> Vec<DirtyRect> fails { Error } {
+    prev.validate()?
+    next.validate()?
+    if prev.w != next.w || prev.h != next.h {
+        fail Error.InvalidDimensions
+    }
+    let tiles = Vec.new<DirtyRect>()
+    let stride = next.w.to_u64() * 4
+    let ty: u32 = 0
+    while ty < next.h {
+        let th = std.num.min(TILE_SIZE, next.h - ty)
+        let tx: u32 = 0
+        while tx < next.w {
+            let tw = std.num.min(TILE_SIZE, next.w - tx)
+            if tile_differs(prev.rgba.view_of(), next.rgba.view_of(), stride, tx, ty, tw, th) {
+                tiles.push(DirtyRect { x: tx, y: ty, w: tw, h: th })
+            }
+            tx += TILE_SIZE
+        }
+        ty += TILE_SIZE
+    }
+    tiles
+}
+
+fn tile_differs(
+    a: [u8],
+    b: [u8],
+    stride: u64,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+) -> bool {
+    let row_bytes = tw.to_u64() * 4
+    for ry in 0..th.to_u64() {
+        let off = (ty.to_u64() + ry) * stride + tx.to_u64() * 4
+        let sa = a[off..(off + row_bytes)]
+        let sb = b[off..(off + row_bytes)]
+        for i in 0..row_bytes {
+            if sa[i] != sb[i] {
+                return true
+            }
+        }
+    }
+    false
+}

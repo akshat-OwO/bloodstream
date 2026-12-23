@@ -1,0 +1,10 @@
+Package {
+    name: "tailscale"
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "security" }
+    ]
+    ffi: Ffi {
+        symbols: ["readlink", "socket", "connect", "write", "read", "close", "getpeername"]
+    }
+}
