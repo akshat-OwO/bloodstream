@@ -1,0 +1,53 @@
+namespace host
+
+@derive(Eq, Show)
+pub enum Error {
+    Config { detail: str },
+    Net { detail: str },
+    Tailscale { detail: str },
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".config/bloodstream")
+}
+
+pub fn peers_file_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "peers.json")
+}
+
+pub fn load_policy() -> security.PolicyStore needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = peers_file_path()
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return security.PolicyStore.empty()
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Error.Config { detail: "failed reading $path" },
+        std.Malformed { .. } => fail Error.Config { detail: "non-utf8 $path" },
+    }
+    security.PolicyStore.from_json(text) catch {
+        std.json.Bad { .. } => fail Error.Config { detail: "malformed JSON in $path" },
+    }
+}
+
+pub fn save_policy(store: security.PolicyStore) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let dir = config_dir()
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Error.Config { detail: "failed creating $dir" },
+    }
+    let path = peers_file_path()
+    let text = store.to_json()
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail Error.Config { detail: "failed writing $path" },
+    }
+}
+
+pub struct ServerConfig {
+    pub bind_ip: str,
+    pub port: u16,
+    pub host_name: str,
+    pub allow_loopback_test: bool = false,
+}

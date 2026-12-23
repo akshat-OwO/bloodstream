@@ -1,0 +1,137 @@
+namespace host
+
+layer MockPlatform: platform.HostPlatform {
+    fn probe() -> platform.PermissionReport {
+        platform.PermissionReport {
+            os_name: "mock",
+            backend_name: "mock",
+            session_active: true,
+            screen_capture_ok: true,
+            input_control_ok: true,
+            notes: [],
+        }
+    }
+
+    fn surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> fails { platform.Error } {
+        [protocol.SurfaceInfo {
+            surface_id: 0,
+            name: "mock-display",
+            kind: protocol.SurfaceKind.Display,
+            primary: true,
+            logical_x: 0,
+            logical_y: 0,
+            logical_w: 32,
+            logical_h: 24,
+            pixel_w: 64,
+            pixel_h: 48,
+            scale_milli: 2000,
+            rotation_deg: 0,
+            geometry_rev,
+        }]
+    }
+
+    fn capture(_surface_id: u32) -> media.FrameBuffer fails { platform.Error } {
+        let px = Vec.with_capacity<u8>(64 * 48 * 4)
+        for _i in 0u64..(64u64 * 48u64) {
+            px.push(220u8)
+            px.push(31u8)
+            px.push(58u8)
+            px.push(255u8)
+        }
+        media.FrameBuffer { w: 64, h: 48, rgba: move px }
+    }
+
+    fn pointer(
+        _kind: protocol.PointerKind,
+        _lx: i32,
+        _ly: i32,
+        _button: protocol.PointerButton,
+        _click_count: u8,
+        _scroll_dx: i32,
+        _scroll_dy: i32,
+    ) fails { platform.Error } {}
+
+    fn key(_chord: platform.KeyChord, _phase: platform.KeyPhase) fails { platform.Error } {}
+    fn text(_s: str) fails { platform.Error } {}
+}
+
+layer MockTailscale: tailscale.LocalApi {
+    fn status() -> tailscale.LocalStatus fails { tailscale.Error } {
+        fail tailscale.Error.NotFound { detail: "unused in loopback test" }
+    }
+    fn whois(_addr: str) -> security.TailnetIdentity fails { tailscale.Error } {
+        fail tailscale.Error.NotFound { detail: "unused in loopback test" }
+    }
+}
+
+test "end-to-end host <-> client TCP handshake, screenshot, lease, and click" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MockPlatform, MockTailscale } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                let policy = security.PolicyStore.empty()
+                policy.pair_peer(
+                    security.TailnetIdentity {
+                        node_id: "loopback-test-node",
+                        node_key: "nodekey:loopback-test",
+                        dns_name: "loopback.test.",
+                        user_id: "test",
+                        tailnet_ip: "127.0.0.1",
+                        tagged: false,
+                    },
+                    protocol.CapMask.from_bits(protocol.CAP_MVP_ALL),
+                    1000,
+                )
+                let cfg = ServerConfig {
+                    bind_ip: "127.0.0.1",
+                    port,
+                    host_name: "test-host",
+                    allow_loopback_test: true,
+                }
+                let rt = HostRuntime.new(move cfg, move policy)
+                let acc = try std.sys.Net.accept(listener)
+                match move acc {
+                    .Ok(conn_fd) => handle_connection(mut rt, move conn_fd, 2000),
+                    .Err(_) => (),
+                }
+            }
+
+            errdefer std.tasks.Task.cancel(move srv)
+
+            let c = client.connect_ip("127.0.0.1", port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_MVP_ALL))?
+            errdefer c.close()
+            assert c.welcome.host_name == "test-host"
+            assert c.welcome.surfaces.len() == 1
+
+            let snap = c.snapshot(protocol.SnapshotRequestMsg {
+                surface_id: 0,
+                codec: protocol.CodecKind.Png,
+            })?
+            assert snap.meta.encoded_w == 64 && snap.meta.encoded_h == 48
+            let decoded = media.decode_frame(snap.bytes)?
+            assert decoded.w == 64 && decoded.h == 48
+
+            let lease = c.acquire_lease(10000)?
+            let res = c.pointer(protocol.PointerActionMsg {
+                request_id: 7,
+                lease_id: lease.lease_id,
+                frame_id: snap.meta.frame_id,
+                geometry_rev: snap.meta.geometry_rev,
+                kind: protocol.PointerKind.Click,
+                x: 32,
+                y: 24,
+            })?
+            assert res.ok && res.outcome == protocol.ActionOutcome.Injected
+
+            let rel = c.release_lease(lease.lease_id)?
+            assert rel.ok
+
+            c.close()
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

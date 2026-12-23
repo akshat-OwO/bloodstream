@@ -1,0 +1,145 @@
+namespace bloodstream
+
+pub fn cmd_pointer(
+    verb: str,
+    args: Vec<str>,
+    json_mode: bool,
+) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream $verb <peer> --x N --y N", false)
+    }
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let x = flag_u64(args, "--x", 0).to_u32()
+    let y = flag_u64(args, "--y", 0).to_u32()
+    let req_id = flag_u64(args, "--request-id", 1)
+    let count = flag_u64(args, "--count", 1).to_u8()
+    let dx = flag_i32(args, "--dx", 0)
+    let dy = flag_i32(args, "--dy", 0)
+    let btn_s = flag_value(args, "--button") ?? "left"
+    let button = if btn_s == "right" {
+        protocol.PointerButton.Right
+    } else if btn_s == "middle" {
+        protocol.PointerButton.Middle
+    } else {
+        protocol.PointerButton.Left
+    }
+    let kind = if verb == "move" {
+        protocol.PointerKind.Move
+    } else if verb == "scroll" {
+        protocol.PointerKind.Scroll
+    } else {
+        protocol.PointerKind.Click
+    }
+
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_MVP_ALL)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let lease = conn.acquire_lease(security.DEFAULT_LEASE_TTL_MS) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    // Capture fresh reference frame so host maps pixel coords against verified current geometry
+    let snap = conn.snapshot(protocol.SnapshotRequestMsg {
+        surface_id: 0,
+        codec: protocol.CodecKind.Png,
+    }) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    let res = conn.pointer(protocol.PointerActionMsg {
+        request_id: req_id,
+        lease_id: lease.lease_id,
+        frame_id: snap.meta.frame_id,
+        geometry_rev: snap.meta.geometry_rev,
+        kind,
+        x,
+        y,
+        button,
+        click_count: count,
+        scroll_dx: dx,
+        scroll_dy: dy,
+    }) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    let _ = conn.release_lease(lease.lease_id) catch { _ => res.clone() }
+    conn.close()
+    if json_mode {
+        write_line(std.json.encode(res))
+    } else {
+        write_line("$verb($x,$y): ${res.message}")
+    }
+    EXIT_OK
+}
+
+pub fn cmd_key(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream key <peer> --chord <Meta+S>", false)
+    }
+    let .Some(chord) = flag_value(args, "--chord") else {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "missing --chord argument", false)
+    }
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let req_id = flag_u64(args, "--request-id", 1)
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_INPUT_CONTROL)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let lease = conn.acquire_lease(security.DEFAULT_LEASE_TTL_MS) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    let res = conn.key(protocol.KeyActionMsg {
+        request_id: req_id,
+        lease_id: lease.lease_id,
+        chord: chord.clone(),
+        down: true,
+        up: true,
+    }) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    let _ = conn.release_lease(lease.lease_id) catch { _ => res.clone() }
+    conn.close()
+    if json_mode {
+        write_line(std.json.encode(res))
+    } else {
+        write_line("key($chord): ${res.message}")
+    }
+    EXIT_OK
+}
+
+pub fn cmd_type(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream type <peer> --text <str>", false)
+    }
+    let .Some(text) = flag_value(args, "--text") else {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "missing --text argument", false)
+    }
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let req_id = flag_u64(args, "--request-id", 1)
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_INPUT_CONTROL)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let lease = conn.acquire_lease(security.DEFAULT_LEASE_TTL_MS) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    let res = conn.type_text(protocol.TypeActionMsg {
+        request_id: req_id,
+        lease_id: lease.lease_id,
+        text,
+    }) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    let _ = conn.release_lease(lease.lease_id) catch { _ => res.clone() }
+    conn.close()
+    if json_mode {
+        write_line(std.json.encode(res))
+    } else {
+        write_line("type: ${res.message}")
+    }
+    EXIT_OK
+}

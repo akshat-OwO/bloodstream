@@ -1,0 +1,154 @@
+namespace client
+
+pub struct SnapshotReply {
+    pub meta: protocol.FrameMeta,
+    pub codec: protocol.CodecKind,
+    pub bytes: Vec<u8>,
+}
+
+pub struct Connection {
+    pub fd: std.os.Fd,
+    pub welcome: protocol.WelcomeMsg,
+}
+
+pub fn connect_ip(
+    ip_str: str,
+    port: u16,
+    client_kind: protocol.ClientKind,
+    requested_caps: protocol.CapMask,
+) -> Connection needs { std.sys.Net } fails { WireError } {
+    let ip = std.sys.Ipv4Addr.parse(ip_str) catch {
+        std.Malformed { .. } => fail WireError.Codec { detail: "invalid IPv4 address: $ip_str" },
+    }
+    let addr = std.sys.SocketAddr.v4(ip, port)
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        std.sys.IoError { .. } => fail WireError.Io { detail: "connect $ip_str:$port failed" },
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+
+    let hello = protocol.HelloMsg {
+        proto_min: protocol.PROTO_VERSION,
+        proto_max: protocol.PROTO_VERSION,
+        client_kind,
+        requested_caps: requested_caps.bits,
+        requested_modalities: protocol.ModalityMask.desktop().bits,
+    }
+    send_json(fd, protocol.ChannelKind.Control, protocol.MsgType.Hello, hello)?
+
+    let reply = recv_frame_raw(fd, protocol.ChannelKind.Control)?
+    if reply.header.msg_type == protocol.MsgType.Reject {
+        let rej = decode_json<protocol.RejectMsg>(reply)?
+        fail WireError.Rejected { code: rej.code, message: rej.message }
+    }
+    if reply.header.msg_type != protocol.MsgType.Welcome {
+        fail WireError.Codec { detail: "expected Welcome frame" }
+    }
+    let welcome = decode_json<protocol.WelcomeMsg>(reply)?
+    Connection { fd: move fd, welcome }
+}
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Net } {
+    let _ = send_frame_raw(c.fd, protocol.ChannelKind.Control, protocol.MsgType.SessionClose, 0, []) catch {
+        _ => (),
+    }
+    std.sys.Net.close_quiet(move c.fd)
+}
+
+pub fn Connection.acquire_lease(
+    c: Connection,
+    ttl_ms: u64,
+) -> protocol.LeaseGrantMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.LeaseAcquire, protocol.LeaseAcquireMsg { ttl_ms })?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.LeaseGrantMsg>(f, protocol.MsgType.LeaseGrant)?
+}
+
+pub fn Connection.renew_lease(
+    c: Connection,
+    lease_id: u64,
+    ttl_ms: u64,
+) -> protocol.LeaseGrantMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.LeaseRenew, protocol.LeaseRenewMsg { lease_id, ttl_ms })?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.LeaseGrantMsg>(f, protocol.MsgType.LeaseGrant)?
+}
+
+pub fn Connection.release_lease(
+    c: Connection,
+    lease_id: u64,
+) -> protocol.ActionResultMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.LeaseRelease, protocol.LeaseReleaseMsg { lease_id })?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.ActionResultMsg>(f, protocol.MsgType.ActionResult)?
+}
+
+pub fn Connection.snapshot(
+    c: Connection,
+    req: protocol.SnapshotRequestMsg,
+) -> SnapshotReply needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.SnapshotRequest, req)?
+    let meta_frame = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    if meta_frame.header.msg_type == protocol.MsgType.Reject {
+        let rej = decode_json<protocol.RejectMsg>(meta_frame)?
+        fail WireError.Rejected { code: rej.code, message: rej.message }
+    }
+    if meta_frame.header.msg_type != protocol.MsgType.FrameChunk {
+        fail WireError.Codec { detail: "expected FrameChunk metadata" }
+    }
+    let pkt = decode_json<protocol.FramePacketMeta>(meta_frame)?
+    let data_frame = recv_frame_raw(c.fd, protocol.ChannelKind.Media)?
+    if data_frame.header.msg_type != protocol.MsgType.FrameChunk {
+        fail WireError.Codec { detail: "expected FrameChunk payload" }
+    }
+    SnapshotReply { meta: pkt.meta, codec: pkt.codec, bytes: move data_frame.payload }
+}
+
+pub fn Connection.pointer(
+    c: Connection,
+    act: protocol.PointerActionMsg,
+) -> protocol.ActionResultMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.PointerAction, act)?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.ActionResultMsg>(f, protocol.MsgType.ActionResult)?
+}
+
+pub fn Connection.key(
+    c: Connection,
+    act: protocol.KeyActionMsg,
+) -> protocol.ActionResultMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.KeyAction, act)?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.ActionResultMsg>(f, protocol.MsgType.ActionResult)?
+}
+
+pub fn Connection.type_text(
+    c: Connection,
+    act: protocol.TypeActionMsg,
+) -> protocol.ActionResultMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.TypeAction, act)?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.ActionResultMsg>(f, protocol.MsgType.ActionResult)?
+}
+
+pub fn Connection.wait_stable(
+    c: Connection,
+    req: protocol.WaitStableMsg,
+) -> protocol.ActionResultMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.WaitStableRequest, req)?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.ActionResultMsg>(f, protocol.MsgType.ActionResult)?
+}
+
+fn expect_or_reject<T: std.Json>(
+    f: protocol.DecodedFrame,
+    want: protocol.MsgType,
+) -> T fails { WireError } {
+    if f.header.msg_type == protocol.MsgType.Reject {
+        let rej = decode_json<protocol.RejectMsg>(f)?
+        fail WireError.Rejected { code: rej.code, message: rej.message }
+    }
+    if f.header.msg_type != want {
+        fail WireError.Codec { detail: "unexpected protocol message type" }
+    }
+    decode_json<T>(f)?
+}

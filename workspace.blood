@@ -5,6 +5,10 @@ Workspace {
         "pkg/tailscale",
         "pkg/media",
         "pkg/platform",
+        "pkg/client",
+        "pkg/host",
+        "apps/bloodstream",
+        "apps/bloodstreamd",
     ]
     toolchain: "0.0.19"
 }

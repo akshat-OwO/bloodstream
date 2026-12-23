@@ -1,0 +1,9 @@
+Package {
+    name: "client"
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "security" }
+        Dep { name: "tailscale", allow_ffi: true }
+        Dep { name: "media" }
+    ]
+}

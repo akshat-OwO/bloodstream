@@ -1,0 +1,80 @@
+namespace client
+
+@derive(Eq, Show)
+pub enum WireError {
+    Io { detail: str },
+    Eof,
+    Frame { err: protocol.FrameError },
+    Codec { detail: str },
+    Rejected { code: protocol.ErrorCode, message: str },
+}
+
+pub fn read_exact(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+) needs { std.sys.Net } fails { WireError } {
+    while buf.len() < want {
+        let need = want - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, need) catch {
+            std.sys.IoError { .. } => fail WireError.Io { detail: "socket read failed" },
+        }
+        if got == 0 {
+            fail WireError.Eof
+        }
+    }
+}
+
+pub fn send_frame_raw(
+    fd: std.os.Fd,
+    channel: protocol.ChannelKind,
+    msg_type: protocol.MsgType,
+    flags: u16,
+    payload: [u8],
+) needs { std.sys.Net } fails { WireError } {
+    let encoded = protocol.encode_frame(channel, msg_type, flags, payload) catch {
+        e => fail WireError.Frame { err: e },
+    }
+    std.sys.Net.send(fd, encoded) catch {
+        std.sys.IoError { .. } => fail WireError.Io { detail: "socket send failed" },
+    }
+}
+
+pub fn send_json<T: std.Json>(
+    fd: std.os.Fd,
+    channel: protocol.ChannelKind,
+    msg_type: protocol.MsgType,
+    msg: T,
+) needs { std.sys.Net } fails { WireError } {
+    let text = std.json.encode(msg)
+    send_frame_raw(fd, channel, msg_type, 0, text)?
+}
+
+pub fn recv_frame_raw(
+    fd: std.os.Fd,
+    channel: protocol.ChannelKind,
+) -> protocol.DecodedFrame needs { std.sys.Net } fails { WireError } {
+    let hbuf = std.bytes.Bytes.with_capacity(protocol.HEADER_LEN)
+    read_exact(fd, mut hbuf, protocol.HEADER_LEN)?
+    let header = protocol.decode_header(channel, hbuf.view_of()) catch {
+        e => fail WireError.Frame { err: e },
+    }
+    let plen = header.payload_len.to_u64()
+    let pbuf = std.bytes.Bytes.with_capacity(plen)
+    if plen > 0 {
+        read_exact(fd, mut pbuf, plen)?
+    }
+    let payload = std.bytes.Bytes.into_vec(move pbuf)
+    protocol.DecodedFrame {
+        header,
+        payload: move payload,
+        consumed: protocol.HEADER_LEN + plen,
+    }
+}
+
+pub fn decode_json<T: std.Json>(frame: protocol.DecodedFrame) -> T fails { WireError } {
+    protocol.decode_json_payload<T>(frame.payload) catch {
+        std.Malformed { .. } => fail WireError.Codec { detail: "non-utf8 JSON payload" },
+        std.json.Bad { .. } => fail WireError.Codec { detail: "malformed JSON payload" },
+    }
+}

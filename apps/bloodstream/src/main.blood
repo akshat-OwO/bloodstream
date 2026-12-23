@@ -1,0 +1,153 @@
+namespace bloodstream
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_TRANSPORT: u8 = 3
+pub const EXIT_AUTH: u8 = 4
+pub const EXIT_CONFLICT: u8 = 5
+pub const EXIT_INDETERMINATE: u8 = 6
+pub const EXIT_PERMISSION: u8 = 7
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorPayload {
+    pub code: str,
+    pub message: str,
+    pub retryable: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorEnvelope {
+    pub ok: bool,
+    pub error: ErrorPayload,
+}
+
+pub fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("$s\n") catch { std.sys.IoError { .. } => () }
+}
+
+pub fn emit_error(json_mode: bool, exit_code: u8, code: str, message: str, retryable: bool) -> u8 needs { std.sys.Stdio } {
+    if json_mode {
+        let env = ErrorEnvelope {
+            ok: false,
+            error: ErrorPayload { code: code.clone(), message: message.clone(), retryable },
+        }
+        write_line(std.json.encode(env))
+    } else {
+        std.sys.Stdio.eprintln("error[$code]: $message")
+    }
+    exit_code
+}
+
+pub fn map_wire_error(json_mode: bool, e: client.WireError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        client.WireError.Io { detail } => emit_error(json_mode, EXIT_TRANSPORT, "TRANSPORT", detail, true),
+        client.WireError.Eof => emit_error(json_mode, EXIT_INDETERMINATE, "INDETERMINATE", "connection closed mid-flight", false),
+        client.WireError.Frame { .. } => emit_error(json_mode, EXIT_TRANSPORT, "MALFORMED_FRAME", "protocol framing error", false),
+        client.WireError.Codec { detail } => emit_error(json_mode, EXIT_TRANSPORT, "CODEC", detail, false),
+        client.WireError.Rejected { code, message } => {
+            let (ec, cname, retry) = match code {
+                protocol.ErrorCode.Unpaired => (EXIT_AUTH, "UNPAIRED", false),
+                protocol.ErrorCode.Unauthorized => (EXIT_AUTH, "UNAUTHORIZED", false),
+                protocol.ErrorCode.CapabilityDenied => (EXIT_AUTH, "CAPABILITY_DENIED", false),
+                protocol.ErrorCode.LeaseHeld => (EXIT_CONFLICT, "LEASE_HELD", true),
+                protocol.ErrorCode.LeaseExpired => (EXIT_CONFLICT, "LEASE_EXPIRED", true),
+                protocol.ErrorCode.StaleGeometry => (EXIT_CONFLICT, "STALE_GEOMETRY", true),
+                protocol.ErrorCode.OutOfBounds => (EXIT_USAGE, "OUT_OF_BOUNDS", false),
+                protocol.ErrorCode.PermissionMissing => (EXIT_PERMISSION, "PERMISSION_MISSING", false),
+                protocol.ErrorCode.HostSuspended => (EXIT_PERMISSION, "HOST_SUSPENDED", true),
+                protocol.ErrorCode.Timeout => (EXIT_INDETERMINATE, "TIMEOUT", true),
+                _ => (EXIT_TRANSPORT, "HOST_ERROR", false),
+            }
+            emit_error(json_mode, ec, cname, message, retry)
+        },
+    }
+}
+
+pub fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+pub fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    if args.len() < 2 { return .None }
+    for i in 0..(args.len() - 1) {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+pub fn flag_u64(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    let .Some(s) = flag_value(args, flag) else { return fallback }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+pub fn flag_i32(args: Vec<str>, flag: str, fallback: i32) -> i32 {
+    let .Some(s) = flag_value(args, flag) else { return fallback }
+    let v = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => return fallback,
+        std.Overflow { .. } => return fallback,
+    }
+    v.to_i32()
+}
+
+pub fn resolve_peer_target(peer_arg: str) -> str needs { tailscale.LocalApi } fails { tailscale.Error } {
+    if security.is_tailnet_ipv4(peer_arg) || peer_arg == "127.0.0.1" {
+        return peer_arg.clone()
+    }
+    let st = tailscale.LocalApi.status()?
+    if st.self_node.host_name == peer_arg || st.self_node.dns_name == peer_arg {
+        return st.self_node.tailnet_ip
+    }
+    let .Some(dev) = tailscale.resolve_peer_ip(st, peer_arg) else {
+        fail tailscale.Error.NotFound { detail: "tailnet peer '$peer_arg' not found" }
+    }
+    if dev.tailnet_ip.is_empty() {
+        fail tailscale.Error.NotFound { detail: "peer '$peer_arg' has no tailnet IPv4" }
+    }
+    dev.tailnet_ip
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    write_line("bloodstream — dev-first tailnet remote workspace CLI (100% Blood)")
+    write_line("")
+    write_line("Usage:")
+    write_line("  bloodstream doctor [--json]")
+    write_line("  bloodstream devices [--json]")
+    write_line("  bloodstream peers list|pair <peer> [--caps screen.view,input.control]|revoke <node-id> [--json]")
+    write_line("  bloodstream displays <peer> [--port 47812] [--json]")
+    write_line("  bloodstream screenshot <peer> --output <path.png> [--max-width N] [--codec png|jpeg] [--json]")
+    write_line("  bloodstream click <peer> --x N --y N [--button left|right|middle] [--count 1] [--json]")
+    write_line("  bloodstream move <peer> --x N --y N [--json]")
+    write_line("  bloodstream type <peer> --text <str> [--json]")
+    write_line("  bloodstream key <peer> --chord <Meta+S> [--json]")
+    write_line("  bloodstream wait <peer> [--stable-for 250] [--timeout 5000] [--json]")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, tailscale.Live, platform.Live } {
+        let args = std.os.args()
+        let json_mode = has_flag(args, "--json")
+        if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+            print_help()
+            return EXIT_OK
+        }
+        let cmd = args[0]
+        if cmd == "doctor" { return cmd_doctor(json_mode) }
+        if cmd == "devices" { return cmd_devices(json_mode) }
+        if cmd == "peers" { return cmd_peers(args, json_mode) }
+        if cmd == "displays" { return cmd_displays(args, json_mode) }
+        if cmd == "screenshot" { return cmd_screenshot(args, json_mode) }
+        if cmd == "wait" { return cmd_wait(args, json_mode) }
+        if cmd == "click" || cmd == "move" || cmd == "scroll" { return cmd_pointer(cmd, args, json_mode) }
+        if cmd == "type" { return cmd_type(args, json_mode) }
+        if cmd == "key" { return cmd_key(args, json_mode) }
+        emit_error(json_mode, EXIT_USAGE, "UNKNOWN_COMMAND", "unknown command: $cmd", false)
+    }
+}

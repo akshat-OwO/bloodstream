@@ -1,0 +1,259 @@
+namespace bloodstream
+
+@derive(Eq, Show, std.Json)
+struct DoctorReport {
+    ok: bool,
+    tailscale_running: bool,
+    tailnet_ip: str,
+    host_name: str,
+    peer_count: u64,
+    paired_peers: u64,
+    platform: platform.PermissionReport,
+}
+
+@derive(Eq, Show, std.Json)
+struct DevicesEnvelope {
+    ok: bool,
+    self_node: tailscale.PeerDevice,
+    peers: Vec<tailscale.PeerDevice>,
+}
+
+@derive(Eq, Show, std.Json)
+struct DisplaysEnvelope {
+    ok: bool,
+    host_name: str,
+    host_os: str,
+    surfaces: Vec<protocol.SurfaceInfo>,
+}
+
+@derive(Eq, Show, std.Json)
+struct ScreenshotEnvelope {
+    ok: bool,
+    output: str,
+    bytes: u64,
+    meta: protocol.FrameMeta,
+}
+
+@derive(Eq, Show, std.Json)
+struct PeersEnvelope {
+    ok: bool,
+    peers: Vec<security.PairingRecord>,
+}
+
+pub fn cmd_doctor(json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, tailscale.LocalApi, platform.HostPlatform } {
+    let plat = platform.HostPlatform.probe()
+    let policy = host.load_policy() catch { _ => security.PolicyStore.empty() }
+    let ts_ok = false
+    let self_ip = ""
+    let hname = ""
+    let pcount: u64 = 0
+    let st_res = try tailscale.LocalApi.status()
+    match move st_res {
+        .Ok(st) => {
+            ts_ok = st.backend_state == "Running"
+            self_ip = st.self_node.tailnet_ip
+            hname = st.self_node.host_name
+            pcount = st.peers.len()
+        },
+        .Err(_) => (),
+    }
+    let rep = DoctorReport {
+        ok: ts_ok && plat.session_active,
+        tailscale_running: ts_ok,
+        tailnet_ip: self_ip.clone(),
+        host_name: hname.clone(),
+        peer_count: pcount,
+        paired_peers: policy.peers.len(),
+        platform: plat,
+    }
+    if json_mode {
+        write_line(std.json.encode(rep))
+    } else {
+        write_line("bloodstream doctor")
+        write_line("  tailscale : running=$ts_ok ip=$self_ip host=$hname peers=$pcount")
+        write_line("  paired    : ${rep.paired_peers} authorized peer(s)")
+        write_line("  platform  : ${rep.platform.os_name} (${rep.platform.backend_name})")
+        write_line("  capture   : ${rep.platform.screen_capture_ok}")
+        write_line("  input     : ${rep.platform.input_control_ok}")
+        for note in rep.platform.notes {
+            write_line("  note      : $note")
+        }
+    }
+    if rep.ok { EXIT_OK } else { EXIT_PERMISSION }
+}
+
+pub fn cmd_devices(json_mode: bool) -> u8 needs { std.sys.Stdio, tailscale.LocalApi } {
+    let st = tailscale.LocalApi.status() catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "TAILSCALE_UNREACHABLE", "cannot query local Tailscale daemon", true),
+    }
+    if json_mode {
+        let env = DevicesEnvelope { ok: true, self_node: st.self_node, peers: move st.peers }
+        write_line(std.json.encode(env))
+        return EXIT_OK
+    }
+    write_line("SELF  ${st.self_node.tailnet_ip}  ${st.self_node.host_name} (${st.self_node.os})")
+    for p in st.peers {
+        let state = if p.online { if p.direct { "online/direct" } else { "online/relay" } } else { "offline" }
+        write_line("PEER  ${p.tailnet_ip}  ${p.host_name} (${p.os}) [$state]")
+    }
+    EXIT_OK
+}
+
+pub fn cmd_peers(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream peers list|pair <peer>|revoke <node-id>", false)
+    }
+    let sub = args[1]
+    let store = host.load_policy() catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "POLICY_LOAD", "could not read peers.json", false),
+    }
+    if sub == "list" {
+        if json_mode {
+            write_line(std.json.encode(PeersEnvelope { ok: true, peers: move store.peers }))
+        } else {
+            write_line("Authorized peers (${store.peers.len()}):")
+            for r in store.peers {
+                let status = if r.revoked { "REVOKED" } else { "ACTIVE" }
+                write_line("  ${r.node_id}  ${r.label}  caps=${r.granted_caps}  [$status]")
+            }
+        }
+        return EXIT_OK
+    }
+    if sub == "pair" {
+        if args.len() < 3 {
+            return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream peers pair <peer> [--caps screen.view,input.control]", false)
+        }
+        let target_ip = resolve_peer_target(args[2]) catch {
+            _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "peer '${args[2]}' not found in tailnet", false),
+        }
+        let who = tailscale.LocalApi.whois("$target_ip:1") catch {
+            _ => return emit_error(json_mode, EXIT_TRANSPORT, "WHOIS_FAILED", "Tailscale WhoIs failed for $target_ip", true),
+        }
+        let caps_str = flag_value(args, "--caps") ?? "screen.view,input.control"
+        let caps = protocol.parse_cap_csv(caps_str) catch {
+            std.Malformed { .. } => return emit_error(json_mode, EXIT_USAGE, "BAD_CAPS", "invalid --caps value: $caps_str", false),
+        }
+        store.pair_peer(who, caps, 1)
+        host.save_policy(store) catch {
+            _ => return emit_error(json_mode, EXIT_TRANSPORT, "POLICY_SAVE", "failed to persist peers.json", false),
+        }
+        if json_mode {
+            write_line(std.json.encode(PeersEnvelope { ok: true, peers: move store.peers }))
+        } else {
+            write_line("Paired ${who.dns_name} (${who.node_id}) with caps [$caps_str]")
+        }
+        return EXIT_OK
+    }
+    if sub == "revoke" {
+        if args.len() < 3 {
+            return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream peers revoke <node-id>", false)
+        }
+        let ok = store.revoke_peer(args[2])
+        if !ok {
+            return emit_error(json_mode, EXIT_USAGE, "NOT_FOUND", "peer '${args[2]}' not found in policy store", false)
+        }
+        host.save_policy(store) catch {
+            _ => return emit_error(json_mode, EXIT_TRANSPORT, "POLICY_SAVE", "failed to persist peers.json", false),
+        }
+        write_line(if json_mode { "{\"ok\":true}" } else { "Revoked peer ${args[2]}" })
+        return EXIT_OK
+    }
+    emit_error(json_mode, EXIT_USAGE, "USAGE", "unknown peers subcommand: $sub", false)
+}
+
+pub fn cmd_displays(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream displays <peer>", false)
+    }
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_SCREEN_VIEW)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let env = DisplaysEnvelope {
+        ok: true,
+        host_name: conn.welcome.host_name.clone(),
+        host_os: conn.welcome.host_os.clone(),
+        surfaces: conn.welcome.surfaces.clone(),
+    }
+    conn.close()
+    if json_mode {
+        write_line(std.json.encode(env))
+    } else {
+        write_line("Host: ${env.host_name} (${env.host_os})")
+        for s in env.surfaces {
+            write_line("  surface ${s.surface_id} '${s.name}': logical ${s.logical_w}x${s.logical_h} @ (${s.logical_x},${s.logical_y}), px ${s.pixel_w}x${s.pixel_h}, scale=${s.scale_milli}/1000")
+        }
+    }
+    EXIT_OK
+}
+
+pub fn cmd_screenshot(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream screenshot <peer> --output <path.png>", false)
+    }
+    let out_path = flag_value(args, "--output") ?? "/tmp/bloodstream_shot.png"
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let max_w = flag_u64(args, "--max-width", 0).to_u32()
+    let surface_id = flag_u64(args, "--display", 0).to_u32()
+    let codec_name = flag_value(args, "--codec") ?? "png"
+    let codec = if codec_name == "jpeg" { protocol.CodecKind.Jpeg444 } else { protocol.CodecKind.Png }
+
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_SCREEN_VIEW)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let snap = conn.snapshot(protocol.SnapshotRequestMsg {
+        surface_id,
+        codec,
+        max_width: max_w,
+    }) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    conn.close()
+
+    let byte_count = snap.bytes.len()
+    std.sys.Fs.write(out_path, snap.bytes) catch {
+        std.sys.IoError { .. } => return emit_error(json_mode, EXIT_TRANSPORT, "IO_WRITE", "failed writing $out_path", false),
+    }
+    let env = ScreenshotEnvelope { ok: true, output: out_path.clone(), bytes: byte_count, meta: snap.meta }
+    if json_mode {
+        write_line(std.json.encode(env))
+    } else {
+        write_line("Saved $out_path ($byte_count bytes, frame=${env.meta.frame_id}, ${env.meta.encoded_w}x${env.meta.encoded_h})")
+    }
+    EXIT_OK
+}
+
+pub fn cmd_wait(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream wait <peer> [--stable-for 250] [--timeout 5000]", false)
+    }
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let stable_ms = flag_u64(args, "--stable-for", 250)
+    let timeout_ms = flag_u64(args, "--timeout", 5000)
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_SCREEN_VIEW)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let res = conn.wait_stable(protocol.WaitStableMsg {
+        surface_id: 0,
+        stable_for_ms: stable_ms,
+        timeout_ms,
+    }) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    conn.close()
+    if json_mode {
+        write_line(std.json.encode(res))
+    } else {
+        write_line("wait: ${res.message}")
+    }
+    EXIT_OK
+}

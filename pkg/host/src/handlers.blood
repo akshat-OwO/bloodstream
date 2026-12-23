@@ -1,0 +1,267 @@
+namespace host
+
+fn handle_snapshot(
+    mut rt: HostRuntime,
+    fd: std.os.Fd,
+    sid: u64,
+    granted: protocol.CapMask,
+    frame: protocol.DecodedFrame,
+    now_ms: u64,
+) needs { std.sys.Net, platform.HostPlatform } {
+    if !granted.has(protocol.CAP_SCREEN_VIEW) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "screen.view not granted")
+        return
+    }
+    let req = client.decode_json<protocol.SnapshotRequestMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad SnapshotRequest"); return },
+    }
+    let surfs = platform.HostPlatform.surfaces(rt.arbiter.geometry_rev) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.HostSuspended, "no active display surface"); return },
+    }
+    if surfs.is_empty() {
+        send_reject(fd, protocol.ErrorCode.HostSuspended, "no display available")
+        return
+    }
+    let s = surfs[0]
+    let fb = platform.HostPlatform.capture(req.surface_id) catch {
+        platform.Error.PermissionDenied { detail } => {
+            send_reject(fd, protocol.ErrorCode.PermissionMissing, detail)
+            return
+        },
+        platform.Error.Suspended { detail } => {
+            send_reject(fd, protocol.ErrorCode.HostSuspended, detail)
+            return
+        },
+        _ => {
+            send_reject(fd, protocol.ErrorCode.Internal, "display capture failed")
+            return
+        },
+    }
+    let (crop_x, crop_y, crop_w, crop_h, work_fb) = if req.crop_w > 0 && req.crop_h > 0 {
+        let cropped = fb.crop(req.crop_x, req.crop_y, req.crop_w, req.crop_h) catch {
+            _ => { send_reject(fd, protocol.ErrorCode.OutOfBounds, "invalid crop rectangle"); return },
+        }
+        (req.crop_x, req.crop_y, req.crop_w, req.crop_h, move cropped)
+    } else {
+        (0u32, 0u32, fb.w, fb.h, move fb)
+    }
+
+    let (enc_w, enc_h, encoded) = media.encode_frame(work_fb, req.codec, req.quality, req.max_width) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.Internal, "media encode failed"); return },
+    }
+    let fid = rt.next_frame_id
+    rt.next_frame_id += 1
+
+    let meta = protocol.FrameMeta {
+        session_id: sid,
+        surface_id: s.surface_id,
+        frame_id: fid,
+        geometry_rev: rt.arbiter.geometry_rev,
+        encoded_w: enc_w,
+        encoded_h: enc_h,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        logical_x: s.logical_x,
+        logical_y: s.logical_y,
+        logical_w: s.logical_w,
+        logical_h: s.logical_h,
+        scale_milli: s.scale_milli,
+        rotation_deg: s.rotation_deg,
+        captured_at_ms: now_ms,
+    }
+    let pkt = protocol.FramePacketMeta {
+        meta: meta.clone(),
+        codec: req.codec,
+        keyframe: true,
+        payload_bytes: encoded.len().to_u32(),
+    }
+    rt.last_frame_meta = .Some(move meta)
+
+    let _ = client.send_json(fd, protocol.ChannelKind.Control, protocol.MsgType.FrameChunk, pkt) catch {
+        _ => return,
+    }
+    let _ = client.send_frame_raw(fd, protocol.ChannelKind.Media, protocol.MsgType.FrameChunk, 0, encoded) catch {
+        _ => return,
+    }
+}
+
+fn handle_pointer(
+    mut rt: HostRuntime,
+    fd: std.os.Fd,
+    sid: u64,
+    frame: protocol.DecodedFrame,
+    now_ms: u64,
+) needs { std.sys.Net, platform.HostPlatform } {
+    let req = client.decode_json<protocol.PointerActionMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad PointerAction"); return },
+    }
+    let fresh = rt.arbiter.validate_input(sid, req.lease_id, req.request_id, now_ms) catch {
+        e => {
+            let (code, msg) = map_lease_err(e)
+            send_reject(fd, code, msg)
+            return
+        },
+    }
+    if !fresh {
+        send_action_ok(fd, req.request_id, protocol.ActionOutcome.Accepted, "duplicate request ignored")
+        return
+    }
+    let .Some(ref_meta) = rt.last_frame_meta else {
+        send_reject(fd, protocol.ErrorCode.StaleGeometry, "no reference frame captured in session")
+        return
+    }
+    if req.frame_id != 0 && req.frame_id != ref_meta.frame_id {
+        send_reject(fd, protocol.ErrorCode.StaleGeometry, "frame_id does not match latest geometry")
+        return
+    }
+    let pt = protocol.map_frame_to_logical(ref_meta, rt.arbiter.geometry_rev, req.x, req.y) catch {
+        protocol.GeometryError.StaleRevision => {
+            send_reject(fd, protocol.ErrorCode.StaleGeometry, "stale geometry_rev")
+            return
+        },
+        _ => {
+            send_reject(fd, protocol.ErrorCode.OutOfBounds, "pointer coordinate out of frame bounds")
+            return
+        },
+    }
+    platform.HostPlatform.pointer(req.kind, pt.x, pt.y, req.button, req.click_count, req.scroll_dx, req.scroll_dy) catch {
+        platform.Error.PermissionDenied { detail } => {
+            send_reject(fd, protocol.ErrorCode.PermissionMissing, detail)
+            return
+        },
+        _ => {
+            send_reject(fd, protocol.ErrorCode.Internal, "pointer injection failed")
+            return
+        },
+    }
+    send_action_ok(fd, req.request_id, protocol.ActionOutcome.Injected, "pointer event injected")
+}
+
+fn handle_key(
+    mut rt: HostRuntime,
+    fd: std.os.Fd,
+    sid: u64,
+    frame: protocol.DecodedFrame,
+    now_ms: u64,
+) needs { std.sys.Net, platform.HostPlatform } {
+    let req = client.decode_json<protocol.KeyActionMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad KeyAction"); return },
+    }
+    let fresh = rt.arbiter.validate_input(sid, req.lease_id, req.request_id, now_ms) catch {
+        e => {
+            let (code, msg) = map_lease_err(e)
+            send_reject(fd, code, msg)
+            return
+        },
+    }
+    if !fresh {
+        send_action_ok(fd, req.request_id, protocol.ActionOutcome.Accepted, "duplicate request ignored")
+        return
+    }
+    let chord = platform.parse_key_chord(req.chord) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "unsupported key chord"); return },
+    }
+    let phase = if req.down && req.up {
+        platform.KeyPhase.Press
+    } else if req.down {
+        platform.KeyPhase.Down
+    } else {
+        platform.KeyPhase.Up
+    }
+    if phase == platform.KeyPhase.Down {
+        rt.arbiter.record_key_down(chord.mac_keycode.to_u32())
+    } else if phase == platform.KeyPhase.Up {
+        rt.arbiter.record_key_up(chord.mac_keycode.to_u32())
+    }
+    platform.HostPlatform.key(chord, phase) catch {
+        platform.Error.PermissionDenied { detail } => {
+            send_reject(fd, protocol.ErrorCode.PermissionMissing, detail)
+            return
+        },
+        _ => {
+            send_reject(fd, protocol.ErrorCode.Internal, "key injection failed")
+            return
+        },
+    }
+    send_action_ok(fd, req.request_id, protocol.ActionOutcome.Injected, "key event injected")
+}
+
+fn handle_type(
+    mut rt: HostRuntime,
+    fd: std.os.Fd,
+    sid: u64,
+    frame: protocol.DecodedFrame,
+    now_ms: u64,
+) needs { std.sys.Net, platform.HostPlatform } {
+    let req = client.decode_json<protocol.TypeActionMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad TypeAction"); return },
+    }
+    let fresh = rt.arbiter.validate_input(sid, req.lease_id, req.request_id, now_ms) catch {
+        e => {
+            let (code, msg) = map_lease_err(e)
+            send_reject(fd, code, msg)
+            return
+        },
+    }
+    if !fresh {
+        send_action_ok(fd, req.request_id, protocol.ActionOutcome.Accepted, "duplicate request ignored")
+        return
+    }
+    platform.HostPlatform.text(req.text) catch {
+        platform.Error.PermissionDenied { detail } => {
+            send_reject(fd, protocol.ErrorCode.PermissionMissing, detail)
+            return
+        },
+        _ => {
+            send_reject(fd, protocol.ErrorCode.Internal, "text injection failed")
+            return
+        },
+    }
+    send_action_ok(fd, req.request_id, protocol.ActionOutcome.Injected, "text injected")
+}
+
+fn handle_wait_stable(
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+    frame: protocol.DecodedFrame,
+) needs { std.sys.Net, platform.HostPlatform } {
+    if !granted.has(protocol.CAP_SCREEN_VIEW) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "screen.view not granted")
+        return
+    }
+    let req = client.decode_json<protocol.WaitStableMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad WaitStableRequest"); return },
+    }
+    let f1 = platform.HostPlatform.capture(req.surface_id) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.Internal, "wait capture failed"); return },
+    }
+    let h1 = media.frame_hash_fnv1a(f1.rgba)
+    let f2 = platform.HostPlatform.capture(req.surface_id) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.Internal, "wait capture 2 failed"); return },
+    }
+    let h2 = media.frame_hash_fnv1a(f2.rgba)
+    let outcome = if h1 == h2 { protocol.ActionOutcome.Observed } else { protocol.ActionOutcome.Accepted }
+    send_action_ok(fd, 0, outcome, "frame stability sampled")
+}
+
+fn send_action_ok(
+    fd: std.os.Fd,
+    request_id: u64,
+    outcome: protocol.ActionOutcome,
+    message: str,
+) needs { std.sys.Net } {
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.ActionResult,
+        protocol.ActionResultMsg {
+            request_id,
+            ok: true,
+            outcome,
+            error_code: .None,
+            message: message.clone(),
+        },
+    ) catch { _ => () }
+}

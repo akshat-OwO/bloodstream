@@ -1,0 +1,120 @@
+namespace bloodstreamd
+
+fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    if args.len() < 2 { return .None }
+    for i in 0..(args.len() - 1) {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn log_line(msg: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("$msg\n") catch { std.sys.IoError { .. } => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, tailscale.Live, platform.Live } {
+        let args = std.os.args()
+        let port: u16 = match flag_value(args, "--port") {
+            .Some(s) => {
+                let p = std.num.parse_u64(s) catch {
+                    std.Malformed { .. } => protocol.DEFAULT_PORT.to_u64(),
+                    std.Overflow { .. } => protocol.DEFAULT_PORT.to_u64(),
+                }
+                p.to_u16()
+            },
+            .None => protocol.DEFAULT_PORT,
+        }
+        let max_conns: u64 = match flag_value(args, "--max-conns") {
+            .Some(s) => std.num.parse_u64(s) catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            },
+            .None => 0,
+        }
+        let pair_self = has_flag(args, "--pair-self")
+
+        let st = tailscale.LocalApi.status() catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodstreamd: failed to query local Tailscale daemon (fail-closed)")
+                return 3
+            },
+        }
+        let bind_ip_str = flag_value(args, "--bind") ?? st.self_node.tailnet_ip.clone()
+        if !security.is_tailnet_ipv4(bind_ip_str) {
+            std.sys.Stdio.eprintln("bloodstreamd: refusing to bind non-tailnet address '$bind_ip_str'")
+            return 4
+        }
+        let bind_ip = std.sys.Ipv4Addr.parse(bind_ip_str) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodstreamd: invalid IPv4 '$bind_ip_str'")
+                return 2
+            },
+        }
+
+        let policy = host.load_policy() catch { _ => security.PolicyStore.empty() }
+        if pair_self {
+            let who = tailscale.LocalApi.whois("$bind_ip_str:1") catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bloodstreamd: --pair-self WhoIs failed")
+                    return 3
+                },
+            }
+            policy.pair_peer(who, protocol.CapMask.from_bits(protocol.CAP_MVP_ALL), 1)
+        }
+
+        let plat = platform.HostPlatform.probe()
+        let addr = std.sys.SocketAddr.v4(bind_ip, port)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false }) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodstreamd: failed to bind $bind_ip_str:$port")
+                return 3
+            },
+        }
+        defer std.sys.Net.close_quiet(move listener)
+
+        log_line("bloodstreamd listening on $bind_ip_str:$port (host=${st.self_node.host_name}, os=${plat.os_name}, backend=${plat.backend_name}, paired=${policy.peers.len()})")
+        for note in plat.notes {
+            log_line("  warning: $note")
+        }
+
+        let cfg = host.ServerConfig {
+            bind_ip: bind_ip_str,
+            port,
+            host_name: st.self_node.host_name.clone(),
+            allow_loopback_test: false,
+        }
+        let rt = host.HostRuntime.new(move cfg, move policy)
+        let served: u64 = 0
+        loop {
+            let conn_fd = std.sys.Net.accept(listener) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            // Reload policy on each connection so live `bloodstream peers pair/revoke` takes effect immediately
+            let loaded = try host.load_policy()
+            match move loaded {
+                .Ok(fresh) => {
+                    if !pair_self {
+                        rt.policy = move fresh
+                    }
+                },
+                .Err(_) => (),
+            }
+            host.handle_connection(mut rt, move conn_fd, served + 1)
+            served += 1
+            if max_conns > 0 && served >= max_conns {
+                break ()
+            }
+        }
+        0
+    }
+}

@@ -1,0 +1,252 @@
+namespace host
+
+pub struct HostRuntime {
+    pub config: ServerConfig,
+    pub policy: security.PolicyStore,
+    pub arbiter: security.SessionArbiter,
+    pub next_frame_id: u64,
+    pub last_frame_meta: Option<protocol.FrameMeta>,
+}
+
+pub fn HostRuntime.new(move config: ServerConfig, move policy: security.PolicyStore) -> HostRuntime {
+    HostRuntime {
+        config,
+        policy,
+        arbiter: security.SessionArbiter.new(),
+        next_frame_id: 1,
+        last_frame_meta: .None,
+    }
+}
+
+fn send_reject(
+    fd: std.os.Fd,
+    code: protocol.ErrorCode,
+    message: str,
+) needs { std.sys.Net } {
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.Reject,
+        protocol.RejectMsg { code, message: message.clone() },
+    ) catch { _ => () }
+}
+
+fn peer_ipv4_string(fd: std.os.Fd) -> str needs { std.os.Libc } fails { Error } {
+    let bits = std.os.peer_addr(fd) catch {
+        std.os.Errno { .. } => fail Error.Net { detail: "getpeername failed on accepted socket" },
+    }
+    std.sys.Ipv4Addr.from_bits(bits).text()
+}
+
+pub fn handle_connection(
+    mut rt: HostRuntime,
+    move fd: std.os.Fd,
+    now_ms: u64,
+) needs { std.sys.Net, std.os.Libc, tailscale.LocalApi, platform.HostPlatform } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    // 1. Fail-closed Tailscale WhoIs identity resolution from kernel socket peer
+    let peer_ip = peer_ipv4_string(fd) catch {
+        _ => {
+            send_reject(fd, protocol.ErrorCode.Unauthorized, "could not resolve socket peer IP")
+            return
+        },
+    }
+    let identity = if rt.config.allow_loopback_test && peer_ip == "127.0.0.1" {
+        security.TailnetIdentity {
+            node_id: "loopback-test-node",
+            node_key: "nodekey:loopback-test",
+            dns_name: "loopback.test.",
+            user_id: "test",
+            tailnet_ip: "127.0.0.1",
+            tagged: false,
+        }
+    } else {
+        if !security.is_tailnet_ipv4(peer_ip) {
+            send_reject(fd, protocol.ErrorCode.Unauthorized, "non-tailnet source IP rejected")
+            return
+        }
+        tailscale.LocalApi.whois("$peer_ip:1") catch {
+            _ => {
+                send_reject(fd, protocol.ErrorCode.Unauthorized, "Tailscale WhoIs failed (fail-closed)")
+                return
+            },
+        }
+    }
+
+    // 2. Receive Hello and authorize against host pairing policy
+    let first = client.recv_frame_raw(fd, protocol.ChannelKind.Control) catch {
+        _ => return,
+    }
+    if first.header.msg_type != protocol.MsgType.Hello {
+        send_reject(fd, protocol.ErrorCode.MalformedFrame, "expected Hello")
+        return
+    }
+    let hello = client.decode_json<protocol.HelloMsg>(first) catch {
+        _ => {
+            send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad Hello JSON")
+            return
+        },
+    }
+    if hello.proto_min > protocol.PROTO_VERSION || hello.proto_max < protocol.PROTO_VERSION {
+        send_reject(fd, protocol.ErrorCode.UnsupportedVersion, "protocol version mismatch")
+        return
+    }
+
+    let req_caps = protocol.CapMask.from_bits(hello.requested_caps)
+    let granted = match rt.policy.authorize(identity, req_caps) {
+        security.AuthDecision.Allowed { granted_caps } => granted_caps,
+        security.AuthDecision.Denied { code, reason } => {
+            send_reject(fd, code, reason)
+            return
+        },
+    }
+
+    let surfaces = platform.HostPlatform.surfaces(rt.arbiter.geometry_rev) catch {
+        _ => [],
+    }
+    let sid = rt.arbiter.register_session(identity.node_id, granted, hello.client_kind)
+    defer {
+        let _released = rt.arbiter.disconnect_session(sid)
+    }
+
+    let host_os = if std.os.target() == std.os.Os.MacOs { "macos" } else { "linux" }
+    let welcome = protocol.WelcomeMsg {
+        proto_ver: protocol.PROTO_VERSION,
+        session_id: sid,
+        media_bind_token: "sess-$sid",
+        host_name: rt.config.host_name.clone(),
+        host_os,
+        granted_caps: granted.bits,
+        supported_modalities: protocol.ModalityMask.desktop().bits,
+        surfaces,
+    }
+    let _ = client.send_json(fd, protocol.ChannelKind.Control, protocol.MsgType.Welcome, welcome) catch {
+        _ => return,
+    }
+
+    // 3. Authenticated session request loop
+    session_loop(mut rt, fd, sid, granted, now_ms)
+}
+
+fn session_loop(
+    mut rt: HostRuntime,
+    fd: std.os.Fd,
+    sid: u64,
+    granted: protocol.CapMask,
+    now_ms: u64,
+) needs { std.sys.Net, platform.HostPlatform } {
+    loop {
+        let frame = client.recv_frame_raw(fd, protocol.ChannelKind.Control) catch {
+            _ => break (),
+        }
+        match frame.header.msg_type {
+            protocol.MsgType.SessionClose => break (),
+            protocol.MsgType.Ping => {
+                let _ = client.send_frame_raw(fd, protocol.ChannelKind.Control, protocol.MsgType.Pong, 0, []) catch {
+                    _ => break (),
+                }
+            },
+            protocol.MsgType.LeaseAcquire => handle_lease_acquire(mut rt, fd, sid, frame, now_ms),
+            protocol.MsgType.LeaseRenew => handle_lease_renew(mut rt, fd, sid, frame, now_ms),
+            protocol.MsgType.LeaseRelease => handle_lease_release(mut rt, fd, sid, frame),
+            protocol.MsgType.SnapshotRequest => handle_snapshot(mut rt, fd, sid, granted, frame, now_ms),
+            protocol.MsgType.PointerAction => handle_pointer(mut rt, fd, sid, frame, now_ms),
+            protocol.MsgType.KeyAction => handle_key(mut rt, fd, sid, frame, now_ms),
+            protocol.MsgType.TypeAction => handle_type(mut rt, fd, sid, frame, now_ms),
+            protocol.MsgType.WaitStableRequest => handle_wait_stable(fd, granted, frame),
+            _ => send_reject(fd, protocol.ErrorCode.MalformedFrame, "unsupported message type"),
+        }
+    }
+}
+
+fn map_lease_err(e: security.LeaseError) -> (protocol.ErrorCode, str) {
+    match e {
+        security.LeaseError.HostSuspended => (protocol.ErrorCode.HostSuspended, "host session is suspended"),
+        security.LeaseError.UnknownSession => (protocol.ErrorCode.Unauthorized, "unknown session"),
+        security.LeaseError.CapabilityDenied => (protocol.ErrorCode.CapabilityDenied, "input.control not granted"),
+        security.LeaseError.LeaseHeld => (protocol.ErrorCode.LeaseHeld, "another controller holds the lease"),
+        security.LeaseError.InvalidLease => (protocol.ErrorCode.LeaseExpired, "invalid lease id"),
+        security.LeaseError.Expired => (protocol.ErrorCode.LeaseExpired, "control lease expired"),
+    }
+}
+
+fn handle_lease_acquire(
+    mut rt: HostRuntime,
+    fd: std.os.Fd,
+    sid: u64,
+    frame: protocol.DecodedFrame,
+    now_ms: u64,
+) needs { std.sys.Net } {
+    let req = client.decode_json<protocol.LeaseAcquireMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad LeaseAcquire"); return },
+    }
+    let grant = rt.arbiter.acquire_lease(sid, req.ttl_ms, now_ms) catch {
+        e => {
+            let (code, msg) = map_lease_err(e)
+            send_reject(fd, code, msg)
+            return
+        },
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.LeaseGrant,
+        protocol.LeaseGrantMsg { lease_id: grant.lease_id, expires_at_ms: grant.expires_at_ms },
+    ) catch { _ => () }
+}
+
+fn handle_lease_renew(
+    mut rt: HostRuntime,
+    fd: std.os.Fd,
+    sid: u64,
+    frame: protocol.DecodedFrame,
+    now_ms: u64,
+) needs { std.sys.Net } {
+    let req = client.decode_json<protocol.LeaseRenewMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad LeaseRenew"); return },
+    }
+    let grant = rt.arbiter.renew_lease(sid, req.lease_id, req.ttl_ms, now_ms) catch {
+        e => {
+            let (code, msg) = map_lease_err(e)
+            send_reject(fd, code, msg)
+            return
+        },
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.LeaseGrant,
+        protocol.LeaseGrantMsg { lease_id: grant.lease_id, expires_at_ms: grant.expires_at_ms },
+    ) catch { _ => () }
+}
+
+fn handle_lease_release(
+    mut rt: HostRuntime,
+    fd: std.os.Fd,
+    sid: u64,
+    frame: protocol.DecodedFrame,
+) needs { std.sys.Net } {
+    let req = client.decode_json<protocol.LeaseReleaseMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad LeaseRelease"); return },
+    }
+    let _released = rt.arbiter.release_lease(sid, req.lease_id) catch {
+        e => {
+            let (code, msg) = map_lease_err(e)
+            send_reject(fd, code, msg)
+            return
+        },
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.ActionResult,
+        protocol.ActionResultMsg {
+            request_id: 0,
+            ok: true,
+            outcome: protocol.ActionOutcome.Observed,
+            error_code: .None,
+            message: "lease released",
+        },
+    ) catch { _ => () }
+}
