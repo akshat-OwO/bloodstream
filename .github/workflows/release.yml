@@ -1,0 +1,201 @@
+# Publishes bloodstream prebuilt binaries and a GitHub Release with generated notes.
+#
+# Triggered via workflow_dispatch (version + dry_run). A real release runs the full CI gate on
+# the exact commit being released, builds verified tarballs + .sha256 checksums for macOS arm64
+# and Linux x86_64/arm64, pushes the git tag, and creates the GitHub Release via `gh release`.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 0.1.0 or 0.2.0-alpha.1"
+        required: true
+        type: string
+      dry_run:
+        description: "Build, pack, and verify, but publish nothing"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Resolve release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      name: ${{ steps.release.outputs.name }}
+      is_prerelease: ${{ steps.release.outputs.is_prerelease }}
+      make_latest: ${{ steps.release.outputs.make_latest }}
+      notes_start_tag: ${{ steps.release.outputs.notes_start_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Refuse to publish from a branch other than main
+        if: ${{ !inputs.dry_run }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Real releases must run from main; got ${GITHUB_REF}."
+            exit 1
+          fi
+
+      - id: release
+        name: Resolve version, tag, and release notes baseline
+        run: bash scripts/release/resolve.sh --sha "$GITHUB_SHA" "${{ inputs.version }}"
+
+  quality:
+    name: CI gate
+    needs: [preflight]
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [preflight, quality]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            build_ui: true
+            linux_deps: false
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            build_ui: false
+            linux_deps: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            build_ui: false
+            linux_deps: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp release version
+        run: bash scripts/release/stamp-version.sh "${{ needs.preflight.outputs.version }}"
+
+      - name: Install Linux Clang and X11 dev libraries
+        if: matrix.linux_deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld libx11-dev libxtst-dev
+
+      - name: Install Blood 0.0.19
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binaries
+        env:
+          BLOOD_CPU: generic
+        run: |
+          mkdir -p dist/bin
+          blood build --release bloodstream.main -o dist/bin/bloodstream
+          blood build --release bloodstreamd.main -o dist/bin/bloodstreamd
+          if [ "${{ matrix.build_ui }}" = "true" ]; then
+            blood build --release bloodstream_ui.main -o dist/bin/bloodstream_ui
+          fi
+          ./dist/bin/bloodstream --version
+          ./dist/bin/bloodstreamd --version
+
+      - name: Pack tarball and SHA-256 checksum
+        run: |
+          mkdir -p dist/archives
+          archive="bloodstream-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/archives/${archive}" -C dist/bin .
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist/archives && sha256sum "${archive}" > "${archive}.sha256")
+          else
+            (cd dist/archives && shasum -a 256 "${archive}" > "${archive}.sha256")
+          fi
+          cat "dist/archives/${archive}.sha256"
+
+      - name: Smoke-test install.sh against local archive
+        run: |
+          smoke_dir="$(mktemp -d)"
+          BLOODSTREAM_DOWNLOAD_URL="file://${PWD}/dist/archives" \
+          BLOODSTREAM_INSTALL_DIR="${smoke_dir}" \
+            sh install.sh
+          "${smoke_dir}/bloodstream" --version
+          rm -rf "${smoke_dir}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/archives/bloodstream-${{ matrix.target }}.tar.gz*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [preflight, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: archives
+          merge-multiple: true
+
+      - name: Create and push release tag
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          existing="$(git ls-remote --tags --refs origin "refs/tags/${TAG}" | cut -f 1 || true)"
+          if [ -n "$existing" ]; then
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::${TAG} exists at ${existing}, not ${GITHUB_SHA}"
+              exit 1
+            fi
+            echo "Tag ${TAG} already exists at ${GITHUB_SHA}."
+            exit 0
+          fi
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/${TAG}"
+
+      - name: Publish GitHub Release with generated notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          NAME: ${{ needs.preflight.outputs.name }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+          MAKE_LATEST: ${{ needs.preflight.outputs.make_latest }}
+          NOTES_START_TAG: ${{ needs.preflight.outputs.notes_start_tag }}
+        run: |
+          notes_args=()
+          if [ -n "$NOTES_START_TAG" ]; then
+            notes_args=(--notes-start-tag "$NOTES_START_TAG")
+          fi
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$NAME" \
+            --generate-notes \
+            "${notes_args[@]}" \
+            --prerelease="$IS_PRERELEASE" \
+            --latest="$MAKE_LATEST" \
+            archives/bloodstream-*.tar.gz \
+            archives/bloodstream-*.tar.gz.sha256

@@ -24,6 +24,10 @@ fn log_line(msg: str) needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, tailscale.Live, platform.Live } {
         let args = std.os.args()
+        if !args.is_empty() && (args[0] == "--version" || args[0] == "-V" || args[0] == "version") {
+            log_line("bloodstreamd ${protocol.APP_VERSION}")
+            return 0
+        }
         let port: u16 = match flag_value(args, "--port") {
             .Some(s) => {
                 let p = std.num.parse_u64(s) catch {

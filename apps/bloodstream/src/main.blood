@@ -115,7 +115,7 @@ pub fn resolve_peer_target(peer_arg: str) -> str needs { tailscale.LocalApi } fa
 }
 
 fn print_help() needs { std.sys.Stdio } {
-    write_line("bloodstream — dev-first tailnet remote workspace CLI (100% Blood)")
+    write_line("bloodstream ${protocol.APP_VERSION} — dev-first tailnet remote workspace CLI (100% Blood)")
     write_line("")
     write_line("Usage:")
     write_line("  bloodstream doctor [--json]")
@@ -139,6 +139,10 @@ pub fn main() -> u8 {
             return EXIT_OK
         }
         let cmd = args[0]
+        if cmd == "--version" || cmd == "-V" || cmd == "version" {
+            write_line("bloodstream ${protocol.APP_VERSION}")
+            return EXIT_OK
+        }
         if cmd == "doctor" { return cmd_doctor(json_mode) }
         if cmd == "devices" { return cmd_devices(json_mode) }
         if cmd == "peers" { return cmd_peers(args, json_mode) }

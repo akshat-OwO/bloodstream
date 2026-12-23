@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  loc-limit:
+    name: LOC guardrail (<= 400)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enforce <= 400 LOC per .blood file
+        run: bash scripts/check-loc.sh 400
+
+  check-and-test:
+    name: Blood check & verify (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-24.04
+            install_deps: true
+          - label: macos-arm64
+            os: macos-15
+            install_deps: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Clang and X11 dev libraries
+        if: matrix.install_deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld libx11-dev libxtst-dev
+
+      - name: Install Blood 0.0.19
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: blood --version
+
+      - name: Check workspace and run verification suite (tests + pkg/verify)
+        env:
+          BLOOD_CPU: generic
+        run: |
+          blood check
+          blood test --show-output
+
+      - name: Build CLI and host daemon binaries
+        env:
+          BLOOD_CPU: generic
+        run: |
+          mkdir -p target
+          blood build bloodstream.main -o target/bloodstream
+          blood build bloodstreamd.main -o target/bloodstreamd
+          ./target/bloodstream --version
+          ./target/bloodstreamd --version
+
+      - name: Build native GPU UI (macOS)
+        if: matrix.os == 'macos-15'
+        run: |
+          blood build bloodstream_ui.main -o target/bloodstream_ui

@@ -1,5 +1,6 @@
 namespace protocol
 
+pub const APP_VERSION: str = "0.1.0"
 pub const MAGIC: [u8; 4] = b"BSTR"
 pub const PROTO_VERSION: u16 = 1
 
