@@ -1,0 +1,10 @@
+.blood/
+target/
+*.o
+*.a
+*.dylib
+*.so
+/bloodstream
+/bloodstreamd
+/bloodstream_ui
+.DS_Store
