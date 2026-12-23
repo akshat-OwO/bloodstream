@@ -1,0 +1,72 @@
+namespace protocol
+
+@derive(Eq, Show, std.Json)
+pub struct MediaBindMsg {
+    pub session_id: u64,
+    pub media_bind_token: str,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CursorShape {
+    Arrow,
+    IBeam,
+    Pointer,
+    Crosshair,
+    Hidden,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CursorUpdateMsg {
+    pub surface_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    pub shape: CursorShape,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TileRectHeader {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub codec: CodecKind,
+    pub payload_bytes: u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TileBatchMeta {
+    pub meta: FrameMeta,
+    pub base_frame_id: u64,
+    pub tiles: Vec<TileRectHeader>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HardwareCodecCaps {
+    pub videotoolbox: bool = false,
+    pub vaapi: bool = false,
+    pub h264: bool = false,
+    pub hevc: bool = false,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StreamConfigMsg {
+    pub surface_id: u32,
+    pub target_fps: u16 = 30,
+    pub max_width: u32 = 1280,
+    pub quality: u8 = 78,
+    pub prefer_tiles: bool = true,
+    pub prefer_hw_codec: bool = false,
+    pub cursor_updates: bool = true,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StreamStatsMsg {
+    pub frames_sent: u64,
+    pub keyframes: u64,
+    pub tile_batches: u64,
+    pub dropped_frames: u64,
+    pub avg_encode_ms: u32,
+    pub kbps: u32,
+    pub codec: CodecKind,
+}

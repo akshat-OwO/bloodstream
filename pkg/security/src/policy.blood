@@ -65,6 +65,25 @@ pub fn PolicyStore.revoke_peer(mut store: PolicyStore, node_id: str) -> bool {
     false
 }
 
+pub fn PolicyStore.set_files_root(mut store: PolicyStore, node_id: str, root: str) -> bool {
+    for i in 0..store.peers.len() {
+        if store.peers[i].node_id == node_id {
+            store.peers[i].files_root = root.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn PolicyStore.files_root_for(store: PolicyStore, node_id: str) -> str {
+    for i in 0..store.peers.len() {
+        if store.peers[i].node_id == node_id {
+            return store.peers[i].files_root.clone()
+        }
+    }
+    ""
+}
+
 pub fn PolicyStore.authorize(
     store: PolicyStore,
     id: TailnetIdentity,

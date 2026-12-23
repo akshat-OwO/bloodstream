@@ -1,0 +1,59 @@
+namespace security
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PathError {
+    NoRootConfigured,
+    InvalidPath,
+    TraversalBlocked,
+}
+
+/// Strictly confines a client-supplied relative path under an allowlisted host root directory.
+/// Rejects empty roots, NUL bytes, absolute paths, drive prefixes, and any `..` segments.
+pub fn resolve_jailed_path(allowed_root: str, rel_path: str) -> str fails { PathError } {
+    let root = allowed_root.trim()
+    if root.is_empty() || !root.starts_with("/") {
+        fail PathError.NoRootConfigured
+    }
+    if has_nul(root) || has_nul(rel_path) {
+        fail PathError.InvalidPath
+    }
+    let clean_root = strip_trailing_slashes(root)
+    let rel = rel_path.trim()
+    if rel.is_empty() || rel == "." {
+        return clean_root
+    }
+    if rel.starts_with("/") || rel.starts_with("~") || rel.contains("\\") {
+        fail PathError.TraversalBlocked
+    }
+    let parts = rel.split("/")
+    let safe_segs = Vec.new<str>()
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            fail PathError.TraversalBlocked
+        }
+        safe_segs.push(part.clone())
+    }
+    if safe_segs.is_empty() {
+        return clean_root
+    }
+    let joined = std.text.join(safe_segs, "/")
+    "$clean_root/$joined"
+}
+
+fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}

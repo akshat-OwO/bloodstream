@@ -1,0 +1,41 @@
+namespace security
+
+test "file jail blocks traversal, absolute paths, and missing root" {
+    assert (try resolve_jailed_path("", "a.txt")).is_err()
+    assert (try resolve_jailed_path("relative/root", "a.txt")).is_err()
+    assert (try resolve_jailed_path("/srv/work", "/etc/passwd")).is_err()
+    assert (try resolve_jailed_path("/srv/work", "../secret")).is_err()
+    assert (try resolve_jailed_path("/srv/work", "sub/../../etc/shadow")).is_err()
+    assert (try resolve_jailed_path("/srv/work", "~/.ssh/id_ed25519")).is_err()
+    assert (try resolve_jailed_path("/srv/work", "a\\b")).is_err()
+
+    assert resolve_jailed_path("/srv/work/", "")? == "/srv/work"
+    assert resolve_jailed_path("/srv/work/", ".")? == "/srv/work"
+    assert resolve_jailed_path("/srv/work/", "src/main.blood")? == "/srv/work/src/main.blood"
+}
+
+test "property: resolved jailed paths always stay strictly inside allowed root" {
+    verify.property(verify.TrialOptions { seed: 707, trials: 200, name: "file_jail_confinement" }) { mut t =>
+        let root = "/srv/bloodstream_jail"
+        let segs = t.pick(5)
+        let parts = Vec.new<str>()
+        for _i in 0..segs {
+            let kind = t.pick(5)
+            if kind == 0 { parts.push("..") }
+            else if kind == 1 { parts.push(".") }
+            else if kind == 2 { parts.push("dir") }
+            else if kind == 3 { parts.push("file.txt") }
+            else { parts.push("") }
+        }
+        let rel = std.text.join(parts, "/")
+        let res = try resolve_jailed_path(root, rel)
+        match res {
+            .Ok(resolved) => {
+                let inside = resolved == root || resolved.starts_with("$root/")
+                let no_dotdot = !resolved.contains("/../") && !resolved.ends_with("/..")
+                inside && no_dotdot
+            },
+            .Err(_) => true,
+        }
+    }
+}

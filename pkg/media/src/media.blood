@@ -118,6 +118,12 @@ pub fn encode_frame(
         protocol.CodecKind.PngTile => image.png.encode(final_img) catch {
             _ => fail Error.CodecFailed,
         },
+        protocol.CodecKind.H264Hw => image.jpeg.encode_420(final_img, q) catch {
+            _ => fail Error.CodecFailed,
+        },
+        protocol.CodecKind.HevcHw => image.jpeg.encode_420(final_img, q) catch {
+            _ => fail Error.CodecFailed,
+        },
     }
     if bytes.len() > protocol.MAX_MEDIA_PAYLOAD.to_u64() {
         fail Error.TooLarge

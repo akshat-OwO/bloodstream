@@ -1,0 +1,37 @@
+namespace media
+
+test "adaptive stream controller picks skip, dirty QOI tiles, and JPEG keyframes" {
+    let st = AdaptiveStreamState.new(30, 80, 1280, true)
+    assert st.observe_and_decide(5, 100, 0, false) == FrameDecision.SkipUnchanged
+    assert st.observe_and_decide(5, 100, 12, false) == FrameDecision.DirtyTiles
+    let heavy = st.observe_and_decide(5, 100, 80, false)
+    assert heavy is FrameDecision.FullKeyframe { codec: protocol.CodecKind.Jpeg444, .. }
+
+    // Under sustained congestion (EMA > frame budget), switches to JPEG 4:2:0 and lowers quality
+    let _ = st.observe_and_decide(120, 100, 80, false)
+    let congested = st.observe_and_decide(140, 100, 80, true)
+    assert congested is FrameDecision.FullKeyframe { codec: protocol.CodecKind.Jpeg420, .. }
+}
+
+test "dirty QOI tile batch encode and composite round-trips pixel-exact" {
+    let a = make_gradient(128, 128)
+    let b = FrameBuffer { w: 128, h: 128, rgba: a.rgba.clone() }
+    // Mutate a small cursor/text block in tile (1, 0)
+    for y in 10u64..22u64 {
+        for x in 70u64..86u64 {
+            let idx = (y * 128 + x) * 4
+            b.rgba[idx] = 220u8
+            b.rgba[idx + 1] = 31u8
+            b.rgba[idx + 2] = 58u8
+            b.rgba[idx + 3] = 255u8
+        }
+    }
+    let dirty = diff_dirty_tiles(a, b)?
+    assert dirty.len() == 1
+    let batch = encode_tile_batch(b, dirty)?
+    assert batch.headers.len() == 1
+    // Composite onto client copy of `a` -> must match `b` bit-for-bit!
+    let client_fb = FrameBuffer { w: 128, h: 128, rgba: a.rgba.clone() }
+    apply_tile_batch(mut client_fb, batch.headers, batch.blob.view_of())?
+    assert client_fb.rgba == b.rgba
+}

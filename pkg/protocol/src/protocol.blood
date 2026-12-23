@@ -1,6 +1,6 @@
 namespace protocol
 
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.2.0"
 pub const MAGIC: [u8; 4] = b"BSTR"
 pub const PROTO_VERSION: u16 = 1
 
@@ -30,6 +30,8 @@ pub enum CodecKind {
     Jpeg420,
     QoiTile,
     PngTile,
+    H264Hw,
+    HevcHw,
 }
 
 @derive(Copy, Eq, Hash, Show, std.Json)
@@ -56,8 +58,26 @@ pub enum MsgType {
     ActionResult,
     CursorUpdate,
     FrameChunk,
+    MediaBind,
+    TileBatch,
     PairRequest,
     PairDecision,
+    WindowListRequest,
+    WindowListReply,
+    A11yTreeRequest,
+    A11yTreeReply,
+    ClipboardReadRequest,
+    ClipboardWriteRequest,
+    ClipboardReply,
+    FileListRequest,
+    FileReadRequest,
+    FileWriteRequest,
+    FileReply,
+    ExecRequest,
+    ExecReply,
+    TerminalOpenRequest,
+    TerminalData,
+    TerminalClose,
     SessionClose,
 }
 
@@ -85,8 +105,26 @@ pub fn msg_type_code(m: MsgType) -> u16 {
         MsgType.ActionResult => 44,
         MsgType.CursorUpdate => 45,
         MsgType.FrameChunk => 50,
+        MsgType.MediaBind => 51,
+        MsgType.TileBatch => 52,
         MsgType.PairRequest => 60,
         MsgType.PairDecision => 61,
+        MsgType.WindowListRequest => 70,
+        MsgType.WindowListReply => 71,
+        MsgType.A11yTreeRequest => 72,
+        MsgType.A11yTreeReply => 73,
+        MsgType.ClipboardReadRequest => 74,
+        MsgType.ClipboardWriteRequest => 75,
+        MsgType.ClipboardReply => 76,
+        MsgType.FileListRequest => 77,
+        MsgType.FileReadRequest => 78,
+        MsgType.FileWriteRequest => 79,
+        MsgType.FileReply => 80,
+        MsgType.ExecRequest => 81,
+        MsgType.ExecReply => 82,
+        MsgType.TerminalOpenRequest => 83,
+        MsgType.TerminalData => 84,
+        MsgType.TerminalClose => 85,
         MsgType.SessionClose => 99,
     }
 }
@@ -115,8 +153,26 @@ pub fn msg_type_from_code(code: u16) -> Option<MsgType> {
         44 => .Some(MsgType.ActionResult),
         45 => .Some(MsgType.CursorUpdate),
         50 => .Some(MsgType.FrameChunk),
+        51 => .Some(MsgType.MediaBind),
+        52 => .Some(MsgType.TileBatch),
         60 => .Some(MsgType.PairRequest),
         61 => .Some(MsgType.PairDecision),
+        70 => .Some(MsgType.WindowListRequest),
+        71 => .Some(MsgType.WindowListReply),
+        72 => .Some(MsgType.A11yTreeRequest),
+        73 => .Some(MsgType.A11yTreeReply),
+        74 => .Some(MsgType.ClipboardReadRequest),
+        75 => .Some(MsgType.ClipboardWriteRequest),
+        76 => .Some(MsgType.ClipboardReply),
+        77 => .Some(MsgType.FileListRequest),
+        78 => .Some(MsgType.FileReadRequest),
+        79 => .Some(MsgType.FileWriteRequest),
+        80 => .Some(MsgType.FileReply),
+        81 => .Some(MsgType.ExecRequest),
+        82 => .Some(MsgType.ExecReply),
+        83 => .Some(MsgType.TerminalOpenRequest),
+        84 => .Some(MsgType.TerminalData),
+        85 => .Some(MsgType.TerminalClose),
         99 => .Some(MsgType.SessionClose),
         _ => .None,
     }
@@ -135,6 +191,7 @@ pub enum ErrorCode {
     MalformedFrame,
     HostSuspended,
     PermissionMissing,
+    PathDenied,
     Timeout,
     Internal,
 }

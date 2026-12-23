@@ -1,0 +1,125 @@
+namespace media
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FrameDecision {
+    SkipUnchanged,
+    DirtyTiles,
+    FullKeyframe { codec: protocol.CodecKind, quality: u8 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct AdaptiveStreamState {
+    pub target_fps: u16,
+    pub quality: u8,
+    pub max_width: u32,
+    pub prefer_tiles: bool,
+    pub ema_frame_ms: u32,
+    pub frames_since_keyframe: u32,
+}
+
+pub fn AdaptiveStreamState.new(target_fps: u16, quality: u8, max_width: u32, prefer_tiles: bool) -> AdaptiveStreamState {
+    AdaptiveStreamState {
+        target_fps: std.num.clamp(target_fps, 5, 60),
+        quality: std.num.clamp(quality, 40, 92),
+        max_width,
+        prefer_tiles,
+        ema_frame_ms: 8,
+        frames_since_keyframe: 0,
+    }
+}
+
+/// Adapts quality/FPS based on observed frame encode+send time and picks the fastest encoding strategy.
+pub fn AdaptiveStreamState.observe_and_decide(
+    mut st: AdaptiveStreamState,
+    frame_ms: u32,
+    total_tiles: u64,
+    dirty_tiles: u64,
+    force_keyframe: bool,
+) -> FrameDecision {
+    st.ema_frame_ms = (st.ema_frame_ms * 3 + frame_ms) / 4
+    let budget_ms: u32 = 1000 / std.num.max(1u32, st.target_fps.to_u32())
+    if st.ema_frame_ms > budget_ms && st.quality > 50 {
+        st.quality = std.num.max(50u8, st.quality - 4)
+    } else if st.ema_frame_ms * 2 < budget_ms && st.quality < 88 {
+        st.quality = std.num.min(88u8, st.quality + 2)
+    }
+
+    if force_keyframe || st.frames_since_keyframe >= 180 {
+        st.frames_since_keyframe = 0
+        let codec = if st.ema_frame_ms > budget_ms { protocol.CodecKind.Jpeg420 } else { protocol.CodecKind.Jpeg444 }
+        return FrameDecision.FullKeyframe { codec, quality: st.quality }
+    }
+    if dirty_tiles == 0 {
+        return FrameDecision.SkipUnchanged
+    }
+    st.frames_since_keyframe += 1
+    if st.prefer_tiles && total_tiles > 0 && dirty_tiles * 100 <= total_tiles * 45 {
+        return FrameDecision.DirtyTiles
+    }
+    let codec = if st.ema_frame_ms > budget_ms { protocol.CodecKind.Jpeg420 } else { protocol.CodecKind.Jpeg444 }
+    FrameDecision.FullKeyframe { codec, quality: st.quality }
+}
+
+pub struct EncodedTileBatch {
+    pub headers: Vec<protocol.TileRectHeader>,
+    pub blob: Vec<u8>,
+}
+
+/// Encodes dirty tile rectangles into a single packed QOI tile blob for zero-overhead Media transmission.
+pub fn encode_tile_batch(fb: FrameBuffer, dirty: Vec<DirtyRect>) -> EncodedTileBatch fails { Error } {
+    fb.validate()?
+    let headers = Vec.with_capacity<protocol.TileRectHeader>(dirty.len())
+    let blob = Vec.new<u8>()
+    for rect in dirty {
+        let tile_fb = fb.crop(rect.x, rect.y, rect.w, rect.h)?
+        let (_, _, qoi) = encode_frame(tile_fb, protocol.CodecKind.QoiTile, 80, 0)?
+        if blob.len() + qoi.len() > protocol.MAX_MEDIA_PAYLOAD.to_u64() {
+            fail Error.TooLarge
+        }
+        headers.push(protocol.TileRectHeader {
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+            codec: protocol.CodecKind.QoiTile,
+            payload_bytes: qoi.len().to_u32(),
+        })
+        for b in qoi {
+            blob.push(b)
+        }
+    }
+    EncodedTileBatch { headers: move headers, blob: move blob }
+}
+
+/// Composites a decoded dirty tile batch directly into a persistent RGBA8 client framebuffer.
+pub fn apply_tile_batch(
+    mut canvas: FrameBuffer,
+    headers: Vec<protocol.TileRectHeader>,
+    blob: [u8],
+) fails { Error } {
+    canvas.validate()?
+    let stride = canvas.w.to_u64() * 4
+    let offset: u64 = 0
+    for h in headers {
+        let len = h.payload_bytes.to_u64()
+        if offset + len > blob.len() {
+            fail Error.CodecFailed
+        }
+        if h.x + h.w > canvas.w || h.y + h.h > canvas.h {
+            fail Error.InvalidCrop
+        }
+        let tile = decode_frame(blob[offset..(offset + len)])?
+        if tile.w != h.w || tile.h != h.h {
+            fail Error.InvalidDimensions
+        }
+        let row_bytes = h.w.to_u64() * 4
+        for ry in 0..h.h.to_u64() {
+            let dst_off = (h.y.to_u64() + ry) * stride + h.x.to_u64() * 4
+            let src_off = ry * row_bytes
+            for bx in 0..row_bytes {
+                canvas.rgba[dst_off + bx] = tile.rgba[src_off + bx]
+            }
+        }
+        offset += len
+    }
+}

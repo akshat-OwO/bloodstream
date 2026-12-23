@@ -22,6 +22,7 @@ pub struct PairingRecord {
     pub granted_caps: u32,
     pub paired_at_ms: u64,
     pub revoked: bool = false,
+    pub files_root: str = "",
 }
 
 @derive(Eq, Show)

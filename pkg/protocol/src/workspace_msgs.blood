@@ -1,0 +1,111 @@
+namespace protocol
+
+pub const MAX_EXEC_OUTPUT: u64 = 1048576
+pub const MAX_FILE_TRANSFER: u64 = 8388608
+
+@derive(Eq, Show, std.Json)
+pub struct WindowInfo {
+    pub id: u64,
+    pub title: str,
+    pub app_name: str,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub focused: bool,
+    pub minimized: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WindowListReplyMsg {
+    pub windows: Vec<WindowInfo>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct A11yNode {
+    pub id: str,
+    pub role: str,
+    pub title: str,
+    pub value: str,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub focused: bool,
+    pub enabled: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct A11yTreeReplyMsg {
+    pub app_name: str,
+    pub nodes: Vec<A11yNode>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipboardWriteMsg {
+    pub text: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipboardReplyMsg {
+    pub text: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileEntry {
+    pub name: str,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileListReqMsg {
+    pub rel_path: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileReadReqMsg {
+    pub rel_path: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileWriteReqMsg {
+    pub rel_path: str,
+    pub content_b64: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileReplyMsg {
+    pub path: str,
+    pub entries: Vec<FileEntry> = [],
+    pub content_b64: str = "",
+    pub bytes_written: u64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExecReqMsg {
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub cwd: str = "",
+    pub timeout_ms: u64 = 15000,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExecReplyMsg {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TerminalOpenMsg {
+    pub cols: u16 = 120,
+    pub rows: u16 = 36,
+    pub shell: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TerminalDataMsg {
+    pub data_b64: str,
+}
