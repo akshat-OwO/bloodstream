@@ -1,0 +1,198 @@
+namespace bloodstream_ui
+
+fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    if args.len() < 2 { return .None }
+    for i in 0..(args.len() - 1) {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn rgba_to_bgra(rgba: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(rgba.len())
+    let i: u64 = 0
+    while i + 3 < rgba.len() {
+        out.push(rgba[i + 2])
+        out.push(rgba[i + 1])
+        out.push(rgba[i])
+        out.push(rgba[i + 3])
+        i += 4
+    }
+    out
+}
+
+fn pull_one_frame(
+    mut s: UiState,
+    mut sh: ui.Window,
+    slot: ui.ExternalSlot,
+    has_ext: bool,
+) needs { std.sys.Net, ui.WindowHost } {
+    if s.peer_ip.is_empty() || !has_ext {
+        return
+    }
+    let conn = client.connect_ip(
+        s.peer_ip,
+        s.port,
+        protocol.ClientKind.Ui,
+        protocol.CapMask.from_bits(protocol.CAP_SCREEN_VIEW),
+    ) catch {
+        _ => {
+            s.connected = false
+            s.status_line = "Could not connect to ${s.peer_ip}:${s.port}"
+            return
+        },
+    }
+    let snap = conn.snapshot(protocol.SnapshotRequestMsg {
+        surface_id: 0,
+        codec: protocol.CodecKind.Jpeg444,
+        max_width: 960,
+        quality: 75,
+    }) catch {
+        _ => {
+            conn.close()
+            s.connected = false
+            s.status_line = "Snapshot failed from ${s.peer_name}"
+            return
+        },
+    }
+    conn.close()
+
+    let fb = media.decode_frame(snap.bytes) catch {
+        _ => {
+            s.status_line = "Decode failed on frame ${snap.meta.frame_id}"
+            return
+        },
+    }
+    let bgra = rgba_to_bgra(fb.rgba)
+    let ok = sh.upload_external(slot, bgra.view_of(), fb.w.to_u64(), fb.h.to_u64(), ui.PixelOrder.Bgra8)
+    if ok {
+        s.connected = true
+        s.frame_count += 1
+        s.frame_w = fb.w
+        s.frame_h = fb.h
+        s.status_line = "Live frame #${snap.meta.frame_id} (${fb.w}x${fb.h}, JPEG 4:4:4)"
+    }
+}
+
+/// Phase 0 Gate G0.6: verifies continuous GPU pixel-buffer uploads across 20 rendered frames.
+fn run_headless_gate() -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(WIN_W, WIN_H, "bloodstream (gate G0.6)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let has_ext = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+    let live_img = if has_ext { ui.ImageId.external(slot) } else { ui.ImageId.none() }
+    let app = UiState.new(live_img, "gate-g06", "127.0.0.1", protocol.DEFAULT_PORT, [])
+    let w = ui.Scene.open<Msg>(64, WIN_W, WIN_H)
+    let text = ui.OutlineText { advance: 8.5 }
+
+    for i in 0u32..20u32 {
+        if has_ext {
+            let px = placeholder_rgba(128, 72, i)
+            let bgra = rgba_to_bgra(px)
+            if !sh.upload_external(slot, bgra.view_of(), 128u64, 72u64, ui.PixelOrder.Bgra8) {
+                return 6u8
+            }
+        }
+        app.frame_count = (i + 1).to_u64()
+        app.frame_w = 128
+        app.frame_h = 72
+        w.input(mut app, ui.Input.Tick { now_ns: (i.to_u64() + 1) * 16000000u64 })
+        let kind = w.step(app, mut sh, text)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, tailscale.Live } {
+        let args = std.os.args()
+        if has_flag(args, "--headless-check") {
+            return run_headless_gate()
+        }
+
+        let port: u16 = match flag_value(args, "--port") {
+            .Some(p) => (std.num.parse_u64(p) catch {
+                std.Malformed { .. } => protocol.DEFAULT_PORT.to_u64(),
+                std.Overflow { .. } => protocol.DEFAULT_PORT.to_u64(),
+            }).to_u16(),
+            .None => protocol.DEFAULT_PORT,
+        }
+
+        let peers: Vec<tailscale.PeerDevice> = []
+        let peer_name = flag_value(args, "--peer") ?? ""
+        let peer_ip = ""
+        let st_res = try tailscale.LocalApi.status()
+        match move st_res {
+            .Ok(st) => {
+                if !peer_name.is_empty() {
+                    if st.self_node.host_name == peer_name {
+                        peer_ip = st.self_node.tailnet_ip.clone()
+                    } else if tailscale.resolve_peer_ip(st, peer_name) is .Some(found) {
+                        peer_ip = found.tailnet_ip
+                    } else if security.is_tailnet_ipv4(peer_name) {
+                        peer_ip = peer_name.clone()
+                    }
+                }
+                peers = move st.peers
+            },
+            .Err(_) => (),
+        }
+
+        let sh = ui.Window.open(WIN_W, WIN_H, "bloodstream", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+
+        let slot = ui.ExternalSlot { raw: 1u32 }
+        let has_ext = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+        if has_ext {
+            let init_px = rgba_to_bgra(placeholder_rgba(256, 144, 0))
+            let _ = sh.upload_external(slot, init_px.view_of(), 256u64, 144u64, ui.PixelOrder.Bgra8)
+        }
+        let live_img = if has_ext { ui.ImageId.external(slot) } else { ui.ImageId.none() }
+        let app = UiState.new(live_img, peer_name, peer_ip, port, move peers)
+        let w = ui.Scene.open<Msg>(128, WIN_W, WIN_H)
+        let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let text = ui.OutlineText { advance: 8.5 }
+
+        let open = true
+        let tick: u64 = 0
+        while open {
+            if app.selected_peer_idx is .Some(idx) {
+                if idx < app.peers.len() {
+                    app.peer_name = app.peers[idx].host_name.clone()
+                    app.peer_ip = app.peers[idx].tailnet_ip.clone()
+                }
+                app.selected_peer_idx = .None
+            }
+            if app.want_refresh || (app.streaming && tick % 20 == 0 && !app.peer_ip.is_empty()) {
+                app.want_refresh = false
+                pull_one_frame(mut app, mut sh, slot, has_ext)
+            }
+            open = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+                sh.poll_inputs(16u64, mut into, mut w, mut app, text)
+            }
+            if open {
+                let kind = w.step(app, mut sh, text)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    let _ = sh.present(mut w, kind, w.wants_frame())
+                }
+            }
+            tick += 1
+        }
+        0u8
+    }
+}

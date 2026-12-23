@@ -1,0 +1,96 @@
+namespace bloodstream_ui
+
+pub const WIN_W: f32 = 1040.0
+pub const WIN_H: f32 = 680.0
+pub const VIEW_W: f32 = 960.0
+pub const VIEW_H: f32 = 540.0
+
+// Bloodstream brand palette (matte black #090909 + crimson #dc1f3a)
+pub fn color_bg() -> ui.Color { ui.Color.srgb(9u8, 9u8, 9u8, 1.0) }
+pub fn color_card() -> ui.Color { ui.Color.srgb(18u8, 18u8, 20u8, 1.0) }
+pub fn color_border() -> ui.Color { ui.Color.srgb(38u8, 38u8, 42u8, 1.0) }
+pub fn color_crimson() -> ui.Color { ui.Color.srgb(220u8, 31u8, 58u8, 1.0) }
+pub fn color_text() -> ui.Color { ui.Color.srgb(242u8, 242u8, 244u8, 1.0) }
+pub fn color_muted() -> ui.Color { ui.Color.srgb(154u8, 154u8, 164u8, 1.0) }
+pub fn color_green() -> ui.Color { ui.Color.srgb(46u8, 204u8, 113u8, 1.0) }
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    ToggleStream,
+    RefreshFrame,
+    ToggleLease,
+    KillSession,
+    SelectPeer(u64),
+    Quit,
+}
+
+pub struct UiState {
+    pub live_image: ui.ImageId,
+    pub peer_name: str,
+    pub peer_ip: str,
+    pub port: u16,
+    pub connected: bool,
+    pub streaming: bool,
+    pub has_lease: bool,
+    pub frame_count: u64,
+    pub frame_w: u32,
+    pub frame_h: u32,
+    pub status_line: str,
+    pub peers: Vec<tailscale.PeerDevice>,
+    pub want_refresh: bool,
+    pub want_disconnect: bool,
+    pub want_lease_toggle: bool,
+    pub selected_peer_idx: Option<u64>,
+}
+
+pub fn UiState.new(
+    live_image: ui.ImageId,
+    peer_name: str,
+    peer_ip: str,
+    port: u16,
+    move peers: Vec<tailscale.PeerDevice>,
+) -> UiState {
+    UiState {
+        live_image,
+        peer_name: peer_name.clone(),
+        peer_ip: peer_ip.clone(),
+        port,
+        connected: false,
+        streaming: true,
+        has_lease: false,
+        frame_count: 0,
+        frame_w: 0,
+        frame_h: 0,
+        status_line: "Ready — select a tailnet peer or press Refresh",
+        peers,
+        want_refresh: true,
+        want_disconnect: false,
+        want_lease_toggle: false,
+        selected_peer_idx: .None,
+    }
+}
+
+/// Generates a crimson halftone wave placeholder texture before the first remote frame arrives.
+pub fn placeholder_rgba(w: u32, h: u32, phase: u32) -> Vec<u8> {
+    let px = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let wave = ((x + phase * 6) % 64)
+            let band = (y + wave) % 32
+            let dither = ((x & 3) ^ (y & 3)) == 0
+            let lit = band < 6 && dither
+            if lit {
+                px.push(220u8)
+                px.push(31u8)
+                px.push(58u8)
+                px.push(255u8)
+            } else {
+                px.push(14u8)
+                px.push(14u8)
+                px.push(16u8)
+                px.push(255u8)
+            }
+        }
+    }
+    px
+}

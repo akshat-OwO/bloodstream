@@ -9,6 +9,7 @@ Workspace {
         "pkg/host",
         "apps/bloodstream",
         "apps/bloodstreamd",
+        "apps/bloodstream_ui",
     ]
     toolchain: "0.0.19"
 }

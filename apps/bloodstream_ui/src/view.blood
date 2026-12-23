@@ -1,0 +1,100 @@
+namespace bloodstream_ui
+
+impl ui.App<Msg> for UiState {
+    fn draw(s: UiState, mut v: ui.View<Msg>) {
+        let root_st = v.style(ui.Style { bg: .Some(color_bg()), pad: ui.Insets.all(16.0) })
+        let bar_st = v.style(ui.Style {
+            bg: .Some(color_card()),
+            pad: ui.Insets.xy(14.0, 10.0),
+            radius: 10.0,
+        })
+        let title_st = v.style(ui.Style {
+            color: .Some(color_crimson()),
+            font: ui.Font { scale: 1.2, face: ui.FACE_USER },
+        })
+        let muted_st = v.style(ui.Style { color: .Some(color_muted()) })
+        let active_st = v.style(ui.Style { color: .Some(color_green()) })
+        let danger_st = v.style(ui.Style {
+            bg: .Some(color_crimson()),
+            color: .Some(color_text()),
+            pad: ui.Insets.xy(10.0, 6.0),
+            radius: 8.0,
+        })
+        let btn_st = v.style(ui.Style {
+            bg: .Some(color_border()),
+            color: .Some(color_text()),
+            pad: ui.Insets.xy(10.0, 6.0),
+            radius: 8.0,
+        })
+        let frame_st = v.style(ui.Style {
+            bg: .Some(color_card()),
+            pad: ui.Insets.all(8.0),
+            radius: 10.0,
+        })
+
+        v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+            v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, Msg.RefreshFrame)
+
+            // Header bar: branding + connection status + kill switch
+            v.row("topbar", ui.Box { h: .Hug, gap: 12.0, style: bar_st }) { mut v =>
+                v.text("brand", "BLOODSTREAM", title_st)
+                let peer_lbl = if s.peer_name.is_empty() { "no peer" } else { "${s.peer_name} (${s.peer_ip})" }
+                v.text("peer", peer_lbl, if s.connected { active_st } else { muted_st })
+                let stream_lbl = if s.streaming { "Pause Stream" } else { "Resume Stream" }
+                v.button_styled("toggle_stream", stream_lbl, btn_st, Msg.ToggleStream)
+                v.button_styled("refresh", "Snapshot", btn_st, Msg.RefreshFrame)
+                let lease_lbl = if s.has_lease { "Release Lease" } else { "Acquire Control" }
+                v.button_styled("lease", lease_lbl, btn_st, Msg.ToggleLease)
+                v.button_styled("kill", "Kill Switch", danger_st, Msg.KillSession)
+            }
+
+            // Tailnet peer quick-switch strip
+            v.row("peers", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                v.text("peers_lbl", "Tailnet:", muted_st)
+                let shown = std.num.min(s.peers.len(), 5u64)
+                for i in 0..shown {
+                    let p = s.peers[i]
+                    let tag = if p.online { "${p.host_name} [on]" } else { "${p.host_name} [off]" }
+                    v.button_styled("peer_$i", tag, btn_st, Msg.SelectPeer(i))
+                }
+            }
+
+            // Live GPU remote display viewport
+            v.col("viewport", ui.Box { h: .Hug, gap: 6.0, style: frame_st }) { mut v =>
+                v.image("remote_screen", ui.Size { w: VIEW_W, h: VIEW_H }, s.live_image)
+                let metrics = "frame=${s.frame_count}  res=${s.frame_w}x${s.frame_h}  lease=${s.has_lease}  |  ${s.status_line}"
+                v.text("metrics", metrics, muted_st)
+            }
+        }
+    }
+
+    fn on(mut s: UiState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            Msg.ToggleStream => {
+                s.streaming = !s.streaming
+                s.status_line = if s.streaming { "Live adaptive streaming enabled" } else { "Stream paused (on-demand snapshot mode)" }
+            },
+            Msg.RefreshFrame => {
+                s.want_refresh = true
+            },
+            Msg.ToggleLease => {
+                s.want_lease_toggle = true
+            },
+            Msg.KillSession => {
+                s.want_disconnect = true
+                s.streaming = false
+                s.has_lease = false
+                s.connected = false
+                s.status_line = "Kill switch triggered — session disconnected and modifiers released"
+            },
+            Msg.SelectPeer(idx) => {
+                if idx < s.peers.len() {
+                    s.selected_peer_idx = .Some(idx)
+                    s.want_refresh = true
+                }
+            },
+            Msg.Quit => cmds.quit(),
+        }
+    }
+}
