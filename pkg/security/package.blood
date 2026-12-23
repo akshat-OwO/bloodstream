@@ -1,0 +1,9 @@
+Package {
+    name: "security"
+    deps: [
+        Dep { name: "protocol" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

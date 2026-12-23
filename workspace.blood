@@ -1,0 +1,7 @@
+Workspace {
+    members: [
+        "pkg/protocol",
+        "pkg/security",
+    ]
+    toolchain: "0.0.19"
+}

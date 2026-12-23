@@ -1,0 +1,52 @@
+namespace security
+
+pub const DEFAULT_LEASE_TTL_MS: u64 = 30000
+pub const MAX_LEASE_TTL_MS: u64 = 120000
+pub const MAX_DEDUP_ENTRIES: u64 = 128
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct TailnetIdentity {
+    pub node_id: str,
+    pub node_key: str,
+    pub dns_name: str,
+    pub user_id: str,
+    pub tailnet_ip: str,
+    pub tagged: bool = false,
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct PairingRecord {
+    pub node_id: str,
+    pub node_key: str,
+    pub label: str,
+    pub granted_caps: u32,
+    pub paired_at_ms: u64,
+    pub revoked: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum AuthDecision {
+    Allowed { granted_caps: protocol.CapMask },
+    Denied { code: protocol.ErrorCode, reason: str },
+}
+
+fn parse_octet(s: str) -> Option<u64> {
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v > 255 { .None } else { .Some(v) }
+}
+
+pub fn is_tailnet_ipv4(ip: str) -> bool {
+    let parts = ip.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    let .Some(a) = parse_octet(parts[0]) else { return false }
+    let .Some(b) = parse_octet(parts[1]) else { return false }
+    let .Some(_) = parse_octet(parts[2]) else { return false }
+    let .Some(_) = parse_octet(parts[3]) else { return false }
+    // Tailscale CGNAT range 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+    a == 100 && b >= 64 && b <= 127
+}

@@ -1,0 +1,170 @@
+namespace protocol
+
+@derive(Eq, Show, std.Json)
+pub struct HelloMsg {
+    pub proto_min: u16,
+    pub proto_max: u16,
+    pub client_kind: ClientKind,
+    pub requested_caps: u32,
+    pub requested_modalities: u32,
+    pub media_bind_token: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WelcomeMsg {
+    pub proto_ver: u16,
+    pub session_id: u64,
+    pub media_bind_token: str,
+    pub host_name: str,
+    pub host_os: str,
+    pub granted_caps: u32,
+    pub supported_modalities: u32,
+    pub surfaces: Vec<SurfaceInfo>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RejectMsg {
+    pub code: ErrorCode,
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LeaseAcquireMsg {
+    pub ttl_ms: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LeaseGrantMsg {
+    pub lease_id: u64,
+    pub expires_at_ms: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LeaseRenewMsg {
+    pub lease_id: u64,
+    pub ttl_ms: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LeaseReleaseMsg {
+    pub lease_id: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SnapshotRequestMsg {
+    pub surface_id: u32,
+    pub codec: CodecKind,
+    pub max_width: u32 = 0,
+    pub crop_x: u32 = 0,
+    pub crop_y: u32 = 0,
+    pub crop_w: u32 = 0,
+    pub crop_h: u32 = 0,
+    pub quality: u8 = 80,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StreamStartMsg {
+    pub surface_id: u32,
+    pub target_fps: u16,
+    pub max_width: u32,
+    pub quality: u8,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PointerButton {
+    None,
+    Left,
+    Right,
+    Middle,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PointerKind {
+    Move,
+    Click,
+    Down,
+    Up,
+    Scroll,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PointerActionMsg {
+    pub request_id: u64,
+    pub lease_id: u64,
+    pub frame_id: u64,
+    pub geometry_rev: u64,
+    pub kind: PointerKind,
+    pub x: u32,
+    pub y: u32,
+    pub button: PointerButton = PointerButton.Left,
+    pub click_count: u8 = 1,
+    pub scroll_dx: i32 = 0,
+    pub scroll_dy: i32 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeyActionMsg {
+    pub request_id: u64,
+    pub lease_id: u64,
+    pub chord: str,
+    pub down: bool = true,
+    pub up: bool = true,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TypeActionMsg {
+    pub request_id: u64,
+    pub lease_id: u64,
+    pub text: str,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WaitStableMsg {
+    pub surface_id: u32,
+    pub stable_for_ms: u64,
+    pub timeout_ms: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ActionResultMsg {
+    pub request_id: u64,
+    pub ok: bool,
+    pub outcome: ActionOutcome,
+    pub error_code: Option<ErrorCode>,
+    pub message: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FramePacketMeta {
+    pub meta: FrameMeta,
+    pub codec: CodecKind,
+    pub keyframe: bool,
+    pub payload_bytes: u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PairRequestMsg {
+    pub requested_caps: u32,
+    pub note: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PairDecisionMsg {
+    pub approved: bool,
+    pub granted_caps: u32,
+    pub message: str = "",
+}
+
+pub fn encode_json_frame<T: std.Json>(
+    channel: ChannelKind,
+    msg_type: MsgType,
+    msg: T,
+) -> Vec<u8> fails { FrameError } {
+    let text = std.json.encode(msg)
+    encode_frame(channel, msg_type, 0, text)?
+}
+
+pub fn decode_json_payload<T: std.Json>(payload: [u8]) -> T fails { std.Malformed, std.json.Bad } {
+    let text = std.text.from_utf8_slice(payload)?
+    std.json.decode<T>(text)?
+}

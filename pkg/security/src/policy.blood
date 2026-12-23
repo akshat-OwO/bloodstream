@@ -1,0 +1,116 @@
+namespace security
+
+@derive(Eq, Show, std.Json)
+pub struct PolicyFile {
+    pub version: u32 = 1,
+    pub peers: Vec<PairingRecord> = [],
+}
+
+pub struct PolicyStore {
+    pub peers: Vec<PairingRecord>,
+    pub allow_tagged: bool,
+}
+
+pub fn PolicyStore.empty() -> PolicyStore {
+    PolicyStore { peers: [], allow_tagged: false }
+}
+
+pub fn PolicyStore.from_json(text: str) -> PolicyStore fails { std.json.Bad } {
+    let parsed = std.json.decode<PolicyFile>(text)?
+    PolicyStore { peers: move parsed.peers, allow_tagged: false }
+}
+
+pub fn PolicyStore.to_json(store: PolicyStore) -> str {
+    let file = PolicyFile { version: 1, peers: store.peers.clone() }
+    std.json.encode(file)
+}
+
+pub fn PolicyStore.pair_peer(
+    mut store: PolicyStore,
+    id: TailnetIdentity,
+    caps: protocol.CapMask,
+    now_ms: u64,
+) {
+    for i in 0..store.peers.len() {
+        if store.peers[i].node_id == id.node_id {
+            store.peers[i] = PairingRecord {
+                node_id: id.node_id.clone(),
+                node_key: id.node_key.clone(),
+                label: id.dns_name.clone(),
+                granted_caps: caps.bits,
+                paired_at_ms: now_ms,
+                revoked: false,
+            }
+            return
+        }
+    }
+    store.peers.push(PairingRecord {
+        node_id: id.node_id.clone(),
+        node_key: id.node_key.clone(),
+        label: id.dns_name.clone(),
+        granted_caps: caps.bits,
+        paired_at_ms: now_ms,
+        revoked: false,
+    })
+}
+
+pub fn PolicyStore.revoke_peer(mut store: PolicyStore, node_id: str) -> bool {
+    for i in 0..store.peers.len() {
+        if store.peers[i].node_id == node_id {
+            store.peers[i].revoked = true
+            store.peers[i].granted_caps = 0
+            return true
+        }
+    }
+    false
+}
+
+pub fn PolicyStore.authorize(
+    store: PolicyStore,
+    id: TailnetIdentity,
+    requested: protocol.CapMask,
+) -> AuthDecision {
+    if id.node_id.is_empty() || id.node_key.is_empty() {
+        return AuthDecision.Denied {
+            code: protocol.ErrorCode.Unauthorized,
+            reason: "missing tailscale identity",
+        }
+    }
+    if id.tagged && !store.allow_tagged {
+        return AuthDecision.Denied {
+            code: protocol.ErrorCode.Unauthorized,
+            reason: "tagged tailnet nodes are not permitted by host policy",
+        }
+    }
+    for i in 0..store.peers.len() {
+        let rec = store.peers.get_view(i)
+        let .Some(r) = rec else { continue }
+        if r.node_id != id.node_id {
+            continue
+        }
+        if r.revoked {
+            return AuthDecision.Denied {
+                code: protocol.ErrorCode.Unauthorized,
+                reason: "peer pairing has been revoked",
+            }
+        }
+        if r.node_key != id.node_key {
+            return AuthDecision.Denied {
+                code: protocol.ErrorCode.Unauthorized,
+                reason: "tailscale node key mismatch; re-pair required",
+            }
+        }
+        let granted = protocol.CapMask.from_bits(r.granted_caps).intersect(requested)
+        if granted.is_empty() {
+            return AuthDecision.Denied {
+                code: protocol.ErrorCode.CapabilityDenied,
+                reason: "no requested capabilities are authorized",
+            }
+        }
+        return AuthDecision.Allowed { granted_caps: granted }
+    }
+    AuthDecision.Denied {
+        code: protocol.ErrorCode.Unpaired,
+        reason: "tailnet peer is not paired with this host",
+    }
+}

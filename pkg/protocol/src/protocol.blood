@@ -1,0 +1,147 @@
+namespace protocol
+
+pub const MAGIC: [u8; 4] = b"BSTR"
+pub const PROTO_VERSION: u16 = 1
+
+pub const HEADER_LEN: u64 = 16
+pub const MAX_CONTROL_PAYLOAD: u32 = 262144
+pub const MAX_MEDIA_PAYLOAD: u32 = 16777216
+pub const MAX_IMAGE_DIM: u32 = 8192
+
+pub const DEFAULT_PORT: u16 = 47812
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ChannelKind {
+    Control,
+    Media,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ClientKind {
+    Cli,
+    Ui,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CodecKind {
+    Png,
+    Jpeg444,
+    Jpeg420,
+    QoiTile,
+    PngTile,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MsgType {
+    Hello,
+    Welcome,
+    Reject,
+    Ping,
+    Pong,
+    SurfaceList,
+    SurfaceChanged,
+    LeaseAcquire,
+    LeaseGrant,
+    LeaseRenew,
+    LeaseRelease,
+    SnapshotRequest,
+    StreamStart,
+    StreamStop,
+    KeyframeRequest,
+    PointerAction,
+    KeyAction,
+    TypeAction,
+    WaitStableRequest,
+    ActionResult,
+    CursorUpdate,
+    FrameChunk,
+    PairRequest,
+    PairDecision,
+    SessionClose,
+}
+
+pub fn msg_type_code(m: MsgType) -> u16 {
+    match m {
+        MsgType.Hello => 1,
+        MsgType.Welcome => 2,
+        MsgType.Reject => 3,
+        MsgType.Ping => 4,
+        MsgType.Pong => 5,
+        MsgType.SurfaceList => 10,
+        MsgType.SurfaceChanged => 11,
+        MsgType.LeaseAcquire => 20,
+        MsgType.LeaseGrant => 21,
+        MsgType.LeaseRenew => 22,
+        MsgType.LeaseRelease => 23,
+        MsgType.SnapshotRequest => 30,
+        MsgType.StreamStart => 31,
+        MsgType.StreamStop => 32,
+        MsgType.KeyframeRequest => 33,
+        MsgType.PointerAction => 40,
+        MsgType.KeyAction => 41,
+        MsgType.TypeAction => 42,
+        MsgType.WaitStableRequest => 43,
+        MsgType.ActionResult => 44,
+        MsgType.CursorUpdate => 45,
+        MsgType.FrameChunk => 50,
+        MsgType.PairRequest => 60,
+        MsgType.PairDecision => 61,
+        MsgType.SessionClose => 99,
+    }
+}
+
+pub fn msg_type_from_code(code: u16) -> Option<MsgType> {
+    match code {
+        1 => .Some(MsgType.Hello),
+        2 => .Some(MsgType.Welcome),
+        3 => .Some(MsgType.Reject),
+        4 => .Some(MsgType.Ping),
+        5 => .Some(MsgType.Pong),
+        10 => .Some(MsgType.SurfaceList),
+        11 => .Some(MsgType.SurfaceChanged),
+        20 => .Some(MsgType.LeaseAcquire),
+        21 => .Some(MsgType.LeaseGrant),
+        22 => .Some(MsgType.LeaseRenew),
+        23 => .Some(MsgType.LeaseRelease),
+        30 => .Some(MsgType.SnapshotRequest),
+        31 => .Some(MsgType.StreamStart),
+        32 => .Some(MsgType.StreamStop),
+        33 => .Some(MsgType.KeyframeRequest),
+        40 => .Some(MsgType.PointerAction),
+        41 => .Some(MsgType.KeyAction),
+        42 => .Some(MsgType.TypeAction),
+        43 => .Some(MsgType.WaitStableRequest),
+        44 => .Some(MsgType.ActionResult),
+        45 => .Some(MsgType.CursorUpdate),
+        50 => .Some(MsgType.FrameChunk),
+        60 => .Some(MsgType.PairRequest),
+        61 => .Some(MsgType.PairDecision),
+        99 => .Some(MsgType.SessionClose),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ErrorCode {
+    Unauthorized,
+    Unpaired,
+    CapabilityDenied,
+    LeaseHeld,
+    LeaseExpired,
+    StaleGeometry,
+    OutOfBounds,
+    UnsupportedVersion,
+    MalformedFrame,
+    HostSuspended,
+    PermissionMissing,
+    Timeout,
+    Internal,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ActionOutcome {
+    Accepted,
+    Injected,
+    Observed,
+    Indeterminate,
+}

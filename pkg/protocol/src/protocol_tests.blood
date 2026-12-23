@@ -1,0 +1,187 @@
+namespace protocol
+
+test "capability bitset and csv parsing" {
+    let mask = parse_cap_csv("screen.view, input.control")?
+    assert mask.has(CAP_SCREEN_VIEW)
+    assert mask.has(CAP_INPUT_CONTROL)
+    assert !mask.has(CAP_PROCESS_EXEC)
+    let names = cap_names(mask)
+    assert names.len() == 2
+    assert names[0] == "screen.view"
+    assert names[1] == "input.control"
+
+    let narrowed = mask.without(CAP_INPUT_CONTROL)
+    assert narrowed.has(CAP_SCREEN_VIEW)
+    assert !narrowed.has(CAP_INPUT_CONTROL)
+
+    let bad = try parse_cap_csv("screen.view,root.magic")
+    assert bad.is_err()
+}
+
+test "frame round-trip and strict bounds" {
+    let hello = HelloMsg {
+        proto_min: 1,
+        proto_max: 1,
+        client_kind: ClientKind.Cli,
+        requested_caps: CAP_MVP_ALL,
+        requested_modalities: ModalityMask.desktop().bits,
+    }
+    let raw = encode_json_frame(ChannelKind.Control, MsgType.Hello, hello)?
+    let dec = decode_frame(ChannelKind.Control, raw)?
+    assert dec.header.version == PROTO_VERSION
+    assert dec.header.msg_type == MsgType.Hello
+    assert dec.consumed == raw.len()
+
+    let back = decode_json_payload<HelloMsg>(dec.payload)?
+    assert back == hello
+
+    // Bad magic rejected
+    let broken = raw.clone()
+    broken[0] = 0
+    assert (try decode_frame(ChannelKind.Control, broken)).is_err()
+
+    // Oversized control frame header rejected without allocating payload
+    let w = std.bytes.Writer.new()
+    w.push_bytes(MAGIC)
+    w.push_u16_le(PROTO_VERSION)
+    w.push_u16_le(msg_type_code(MsgType.Ping))
+    w.push_u32_le(MAX_CONTROL_PAYLOAD + 1)
+    w.push_u16_le(0)
+    w.push_u16_le(0)
+    let oversized = w.into_vec()
+    let r = try decode_header(ChannelKind.Control, oversized)
+    assert r.is_err()
+}
+
+test "geometry maps Retina 2x, fractional 1.5x, negative origin, and rotation" {
+    // macOS Retina 2x: 3024x1964 pixels -> 1512x982 logical, negative left monitor origin
+    let mac = FrameMeta {
+        session_id: 1,
+        surface_id: 0,
+        frame_id: 10,
+        geometry_rev: 3,
+        encoded_w: 1512,
+        encoded_h: 982,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 3024,
+        crop_h: 1964,
+        logical_x: -1512,
+        logical_y: 0,
+        logical_w: 1512,
+        logical_h: 982,
+        scale_milli: 2000,
+        rotation_deg: 0,
+        captured_at_ms: 100,
+    }
+    let p = map_frame_to_logical(mac, 3, 756, 491)?
+    assert p.x == -756
+    assert p.y == 491
+
+    // Stale geometry revision must fail
+    let stale = try map_frame_to_logical(mac, 4, 100, 100)
+    assert stale.is_err()
+
+    // Out-of-bounds pixel must fail
+    let oob = try map_frame_to_logical(mac, 3, 1512, 0)
+    assert oob.is_err()
+
+    // Linux elitebook fractional 1.5x (1920x1080 px -> 1280x720 logical)
+    let linux = FrameMeta {
+        session_id: 2,
+        surface_id: 0,
+        frame_id: 11,
+        geometry_rev: 1,
+        encoded_w: 1920,
+        encoded_h: 1080,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 1920,
+        crop_h: 1080,
+        logical_x: 0,
+        logical_y: 0,
+        logical_w: 1280,
+        logical_h: 720,
+        scale_milli: 1500,
+        rotation_deg: 0,
+        captured_at_ms: 200,
+    }
+    let lp = map_frame_to_logical(linux, 1, 960, 540)?
+    assert lp.x == 640
+    assert lp.y == 360
+}
+
+test "property: frame encode/decode round-trip across arbitrary payloads" {
+    verify.property(verify.TrialOptions { seed: 42, trials: 150, name: "frame_roundtrip" }) { mut t =>
+        let len = t.pick(512)
+        let payload = Vec.with_capacity<u8>(len)
+        for _i in 0..len {
+            payload.push(t.draw<u8>())
+        }
+        let flags = t.draw<u16>()
+        let encoded = encode_frame(ChannelKind.Control, MsgType.Ping, flags, payload) catch {
+            FrameError.PayloadTooLarge => return false,
+            FrameError.TooShort => return false,
+            FrameError.BadMagic => return false,
+            FrameError.UnsupportedVersion => return false,
+            FrameError.UnknownMsgType => return false,
+            FrameError.IncompletePayload => return false,
+            FrameError.NonZeroReserved => return false,
+        }
+        let decoded = decode_frame(ChannelKind.Control, encoded) catch {
+            FrameError.PayloadTooLarge => return false,
+            FrameError.TooShort => return false,
+            FrameError.BadMagic => return false,
+            FrameError.UnsupportedVersion => return false,
+            FrameError.UnknownMsgType => return false,
+            FrameError.IncompletePayload => return false,
+            FrameError.NonZeroReserved => return false,
+        }
+        decoded.header.flags == flags && decoded.payload == payload && decoded.consumed == encoded.len()
+    }
+}
+
+test "property: valid frame pixels always land inside logical bounds" {
+    verify.property(verify.TrialOptions { seed: 99, trials: 200, name: "geometry_in_bounds" }) { mut t =>
+        let scale_pick = t.pick(3)
+        let scale_milli: u32 = if scale_pick == 0 { 1000 } else if scale_pick == 1 { 1500 } else { 2000 }
+        let lw: u32 = 640 + t.pick(1280).to_u32()
+        let lh: u32 = 480 + t.pick(720).to_u32()
+        let px_w: u32 = ((lw.to_u64() * scale_milli.to_u64()) / 1000).to_u32()
+        let px_h: u32 = ((lh.to_u64() * scale_milli.to_u64()) / 1000).to_u32()
+        let enc_w: u32 = std.num.max(1u32, px_w / 2)
+        let enc_h: u32 = std.num.max(1u32, px_h / 2)
+        let ox: i32 = t.pick(1000).to_i32() - 500
+        let oy: i32 = t.pick(1000).to_i32() - 500
+        let meta = FrameMeta {
+            session_id: 1,
+            surface_id: 0,
+            frame_id: 1,
+            geometry_rev: 5,
+            encoded_w: enc_w,
+            encoded_h: enc_h,
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: px_w,
+            crop_h: px_h,
+            logical_x: ox,
+            logical_y: oy,
+            logical_w: lw,
+            logical_h: lh,
+            scale_milli,
+            rotation_deg: 0,
+            captured_at_ms: 0,
+        }
+        let fx = t.pick(enc_w.to_u64()).to_u32()
+        let fy = t.pick(enc_h.to_u64()).to_u32()
+        let pt = map_frame_to_logical(meta, 5, fx, fy) catch {
+            GeometryError.StaleRevision => return false,
+            GeometryError.InvalidDimensions => return false,
+            GeometryError.OutOfBounds => return false,
+            GeometryError.UnsupportedRotation => return false,
+        }
+        let in_x = pt.x >= ox && pt.x < ox + lw.to_i32()
+        let in_y = pt.y >= oy && pt.y < oy + lh.to_i32()
+        in_x && in_y
+    }
+}

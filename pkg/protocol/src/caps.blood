@@ -1,0 +1,115 @@
+namespace protocol
+
+pub const CAP_SCREEN_VIEW: u32 = 1
+pub const CAP_INPUT_CONTROL: u32 = 2
+pub const CAP_WINDOWS_INSPECT: u32 = 4
+pub const CAP_A11Y_READ: u32 = 8
+pub const CAP_CLIPBOARD_READ: u32 = 16
+pub const CAP_CLIPBOARD_WRITE: u32 = 32
+pub const CAP_FILES_READ: u32 = 64
+pub const CAP_FILES_WRITE: u32 = 128
+pub const CAP_PROCESS_EXEC: u32 = 256
+pub const CAP_TERMINAL_OPEN: u32 = 512
+
+pub const CAP_MVP_ALL: u32 = CAP_SCREEN_VIEW | CAP_INPUT_CONTROL
+
+pub const MOD_POINTER: u32 = 1
+pub const MOD_KEYBOARD: u32 = 2
+pub const MOD_TEXT: u32 = 4
+pub const MOD_TOUCH: u32 = 8
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CapMask {
+    pub bits: u32 = 0,
+}
+
+pub fn CapMask.empty() -> CapMask {
+    CapMask { bits: 0 }
+}
+
+pub fn CapMask.from_bits(bits: u32) -> CapMask {
+    CapMask { bits }
+}
+
+pub fn CapMask.has(m: CapMask, flag: u32) -> bool {
+    (m.bits & flag) == flag
+}
+
+pub fn CapMask.with(m: CapMask, flag: u32) -> CapMask {
+    CapMask { bits: m.bits | flag }
+}
+
+pub fn CapMask.without(m: CapMask, flag: u32) -> CapMask {
+    CapMask { bits: m.bits & (~flag) }
+}
+
+pub fn CapMask.intersect(a: CapMask, b: CapMask) -> CapMask {
+    CapMask { bits: a.bits & b.bits }
+}
+
+pub fn CapMask.is_empty(m: CapMask) -> bool {
+    m.bits == 0
+}
+
+pub fn parse_cap_name(name: str) -> Option<u32> {
+    if name == "screen.view" { return .Some(CAP_SCREEN_VIEW) }
+    if name == "input.control" { return .Some(CAP_INPUT_CONTROL) }
+    if name == "windows.inspect" { return .Some(CAP_WINDOWS_INSPECT) }
+    if name == "accessibility.read" { return .Some(CAP_A11Y_READ) }
+    if name == "clipboard.read" { return .Some(CAP_CLIPBOARD_READ) }
+    if name == "clipboard.write" { return .Some(CAP_CLIPBOARD_WRITE) }
+    if name == "files.read" { return .Some(CAP_FILES_READ) }
+    if name == "files.write" { return .Some(CAP_FILES_WRITE) }
+    if name == "process.exec" { return .Some(CAP_PROCESS_EXEC) }
+    if name == "terminal.open" { return .Some(CAP_TERMINAL_OPEN) }
+    .None
+}
+
+pub fn parse_cap_csv(csv: str) -> CapMask fails { std.Malformed } {
+    let trimmed = csv.trim()
+    if trimmed.is_empty() {
+        return CapMask.empty()
+    }
+    let parts = trimmed.split(",")
+    let mask = CapMask.empty()
+    for part in parts {
+        let item = part.trim()
+        let .Some(bit) = parse_cap_name(item) else {
+            fail std.Malformed { at: 0 }
+        }
+        mask = mask.with(bit)
+    }
+    mask
+}
+
+pub fn cap_names(m: CapMask) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.has(CAP_SCREEN_VIEW) { out.push("screen.view") }
+    if m.has(CAP_INPUT_CONTROL) { out.push("input.control") }
+    if m.has(CAP_WINDOWS_INSPECT) { out.push("windows.inspect") }
+    if m.has(CAP_A11Y_READ) { out.push("accessibility.read") }
+    if m.has(CAP_CLIPBOARD_READ) { out.push("clipboard.read") }
+    if m.has(CAP_CLIPBOARD_WRITE) { out.push("clipboard.write") }
+    if m.has(CAP_FILES_READ) { out.push("files.read") }
+    if m.has(CAP_FILES_WRITE) { out.push("files.write") }
+    if m.has(CAP_PROCESS_EXEC) { out.push("process.exec") }
+    if m.has(CAP_TERMINAL_OPEN) { out.push("terminal.open") }
+    out
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ModalityMask {
+    pub bits: u32 = 0,
+}
+
+pub fn ModalityMask.desktop() -> ModalityMask {
+    ModalityMask { bits: MOD_POINTER | MOD_KEYBOARD | MOD_TEXT }
+}
+
+pub fn ModalityMask.has(m: ModalityMask, flag: u32) -> bool {
+    (m.bits & flag) == flag
+}
+
+pub fn ModalityMask.intersect(a: ModalityMask, b: ModalityMask) -> ModalityMask {
+    ModalityMask { bits: a.bits & b.bits }
+}

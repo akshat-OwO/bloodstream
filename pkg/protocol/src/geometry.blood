@@ -1,0 +1,125 @@
+namespace protocol
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SurfaceKind {
+    Display,
+    Region,
+    Application,
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct SurfaceInfo {
+    pub surface_id: u32,
+    pub name: str,
+    pub kind: SurfaceKind,
+    pub primary: bool,
+    pub logical_x: i32,
+    pub logical_y: i32,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub pixel_w: u32,
+    pub pixel_h: u32,
+    pub scale_milli: u32,
+    pub rotation_deg: u16,
+    pub geometry_rev: u64,
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct FrameMeta {
+    pub session_id: u64,
+    pub surface_id: u32,
+    pub frame_id: u64,
+    pub geometry_rev: u64,
+    pub encoded_w: u32,
+    pub encoded_h: u32,
+    pub crop_x: u32,
+    pub crop_y: u32,
+    pub crop_w: u32,
+    pub crop_h: u32,
+    pub logical_x: i32,
+    pub logical_y: i32,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub scale_milli: u32,
+    pub rotation_deg: u16,
+    pub captured_at_ms: u64,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct LogicalPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GeometryError {
+    StaleRevision,
+    InvalidDimensions,
+    OutOfBounds,
+    UnsupportedRotation,
+}
+
+pub fn validate_frame_meta(m: FrameMeta) fails { GeometryError } {
+    if m.encoded_w == 0 || m.encoded_h == 0 {
+        fail GeometryError.InvalidDimensions
+    }
+    if m.encoded_w > MAX_IMAGE_DIM || m.encoded_h > MAX_IMAGE_DIM {
+        fail GeometryError.InvalidDimensions
+    }
+    if m.logical_w == 0 || m.logical_h == 0 || m.scale_milli == 0 {
+        fail GeometryError.InvalidDimensions
+    }
+    if m.crop_w == 0 || m.crop_h == 0 {
+        fail GeometryError.InvalidDimensions
+    }
+    let valid_rot = m.rotation_deg == 0 || m.rotation_deg == 90 || m.rotation_deg == 180 || m.rotation_deg == 270
+    if !valid_rot {
+        fail GeometryError.UnsupportedRotation
+    }
+}
+
+/// Translates a pixel coordinate `(fx, fy)` inside a captured/cropped/scaled frame
+/// into the host OS logical coordinate space, rejecting stale revisions and out-of-bounds points.
+pub fn map_frame_to_logical(
+    m: FrameMeta,
+    current_rev: u64,
+    fx: u32,
+    fy: u32,
+) -> LogicalPoint fails { GeometryError } {
+    if m.geometry_rev != current_rev {
+        fail GeometryError.StaleRevision
+    }
+    validate_frame_meta(m)?
+    if fx >= m.encoded_w || fy >= m.encoded_h {
+        fail GeometryError.OutOfBounds
+    }
+
+    // Undo downscaling from encoded image back into crop-local pixels (rounded to nearest).
+    let crop_px_x: u64 = (fx.to_u64() * m.crop_w.to_u64() + (m.encoded_w.to_u64() / 2)) / m.encoded_w.to_u64()
+    let crop_px_y: u64 = (fy.to_u64() * m.crop_h.to_u64() + (m.encoded_h.to_u64() / 2)) / m.encoded_h.to_u64()
+
+    // Offset by crop origin inside full surface pixel space.
+    let surf_px_x: u64 = m.crop_x.to_u64() + crop_px_x
+    let surf_px_y: u64 = m.crop_y.to_u64() + crop_px_y
+
+    // Convert surface pixels to logical offsets using scale_milli (e.g. 2000 for 2x Retina, 1500 for 1.5x).
+    let raw_lx: u64 = (surf_px_x * 1000 + (m.scale_milli.to_u64() / 2)) / m.scale_milli.to_u64()
+    let raw_ly: u64 = (surf_px_y * 1000 + (m.scale_milli.to_u64() / 2)) / m.scale_milli.to_u64()
+
+    let max_lx = m.logical_w.to_u64() - 1
+    let max_ly = m.logical_h.to_u64() - 1
+    let clamped_x = std.num.min(raw_lx, max_lx)
+    let clamped_y = std.num.min(raw_ly, max_ly)
+
+    let (rot_x, rot_y) = match m.rotation_deg {
+        0 => (clamped_x, clamped_y),
+        90 => (max_lx - clamped_y, clamped_x),
+        180 => (max_lx - clamped_x, max_ly - clamped_y),
+        270 => (clamped_y, max_ly - clamped_x),
+        _ => fail GeometryError.UnsupportedRotation,
+    }
+
+    let final_x: i64 = m.logical_x.to_i64() + rot_x.to_i64()
+    let final_y: i64 = m.logical_y.to_i64() + rot_y.to_i64()
+    LogicalPoint { x: final_x.to_i32(), y: final_y.to_i32() }
+}

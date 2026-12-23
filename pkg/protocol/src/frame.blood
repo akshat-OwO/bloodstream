@@ -1,0 +1,103 @@
+namespace protocol
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FrameHeader {
+    pub version: u16,
+    pub msg_type: MsgType,
+    pub payload_len: u32,
+    pub flags: u16,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FrameError {
+    TooShort,
+    BadMagic,
+    UnsupportedVersion,
+    UnknownMsgType,
+    PayloadTooLarge,
+    IncompletePayload,
+    NonZeroReserved,
+}
+
+pub fn max_payload_for(channel: ChannelKind) -> u32 {
+    match channel {
+        ChannelKind.Control => MAX_CONTROL_PAYLOAD,
+        ChannelKind.Media => MAX_MEDIA_PAYLOAD,
+    }
+}
+
+pub fn encode_frame(
+    channel: ChannelKind,
+    msg_type: MsgType,
+    flags: u16,
+    payload: [u8],
+) -> Vec<u8> fails { FrameError } {
+    let max_len = max_payload_for(channel).to_u64()
+    if payload.len() > max_len {
+        fail FrameError.PayloadTooLarge
+    }
+    let w = std.bytes.Writer.with_capacity(HEADER_LEN + payload.len())
+    w.push_bytes(MAGIC)
+    w.push_u16_le(PROTO_VERSION)
+    w.push_u16_le(msg_type_code(msg_type))
+    w.push_u32_le(payload.len().to_u32())
+    w.push_u16_le(flags)
+    w.push_u16_le(0)
+    w.push_bytes(payload)
+    w.into_vec()
+}
+
+pub fn decode_header(
+    channel: ChannelKind,
+    buf: [u8],
+) -> FrameHeader fails { FrameError } {
+    if buf.len() < HEADER_LEN {
+        fail FrameError.TooShort
+    }
+    let r = std.bytes.Reader.new(buf)
+    let .Some(magic) = r.take(4) else { fail FrameError.TooShort }
+    if magic[0] != MAGIC[0] || magic[1] != MAGIC[1] || magic[2] != MAGIC[2] || magic[3] != MAGIC[3] {
+        fail FrameError.BadMagic
+    }
+    let .Some(version) = r.u16_le() else { fail FrameError.TooShort }
+    if version != PROTO_VERSION {
+        fail FrameError.UnsupportedVersion
+    }
+    let .Some(code) = r.u16_le() else { fail FrameError.TooShort }
+    let .Some(msg_type) = msg_type_from_code(code) else {
+        fail FrameError.UnknownMsgType
+    }
+    let .Some(payload_len) = r.u32_le() else { fail FrameError.TooShort }
+    if payload_len > max_payload_for(channel) {
+        fail FrameError.PayloadTooLarge
+    }
+    let .Some(flags) = r.u16_le() else { fail FrameError.TooShort }
+    let .Some(reserved) = r.u16_le() else { fail FrameError.TooShort }
+    if reserved != 0 {
+        fail FrameError.NonZeroReserved
+    }
+    FrameHeader { version, msg_type, payload_len, flags }
+}
+
+pub struct DecodedFrame {
+    pub header: FrameHeader,
+    pub payload: Vec<u8>,
+    pub consumed: u64,
+}
+
+pub fn decode_frame(
+    channel: ChannelKind,
+    buf: [u8],
+) -> DecodedFrame fails { FrameError } {
+    let header = decode_header(channel, buf)?
+    let total = HEADER_LEN + header.payload_len.to_u64()
+    if buf.len() < total {
+        fail FrameError.IncompletePayload
+    }
+    let body = buf[HEADER_LEN..total]
+    let out = Vec.with_capacity<u8>(body.len())
+    for b in body {
+        out.push(b)
+    }
+    DecodedFrame { header, payload: move out, consumed: total }
+}

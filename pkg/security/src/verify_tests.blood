@@ -1,0 +1,288 @@
+namespace security
+
+// Exhaustive state-machine verification using Blood's pkg/verify Model<S, A>.
+// Models two candidate peers (0: paired+control, 1: paired view-only or control),
+// pairing/revocation, exclusive control lease, held modifier keys, and host suspend.
+
+@derive(Copy, Eq, Hash, Show)
+struct ArbiterState {
+    host_suspended: bool,
+    p0_paired: bool,
+    p1_paired: bool,
+    p0_can_ctrl: bool,
+    p1_can_ctrl: bool,
+    p0_connected: bool,
+    p1_connected: bool,
+    lease_holder: u8,   // 0 = none, 1 = peer0, 2 = peer1
+    held_keys: u8,      // count of pressed modifiers/keys (0..=2)
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum ArbiterAction {
+    Pair(u8, bool),
+    Revoke(u8),
+    Connect(u8),
+    Disconnect(u8),
+    AcquireLease(u8),
+    ReleaseLease(u8),
+    ExpireLease,
+    KeyDown(u8),
+    KeyUp(u8),
+    SuspendHost,
+    ResumeHost,
+}
+
+@derive(Copy)
+struct ArbiterModel {}
+
+fn has_ctrl(s: ArbiterState, p: u8) -> bool {
+    if p == 0 { s.p0_paired && s.p0_can_ctrl && s.p0_connected }
+    else { s.p1_paired && s.p1_can_ctrl && s.p1_connected }
+}
+
+impl verify.Model<ArbiterState, ArbiterAction> for ArbiterModel {
+    fn init(_m: ArbiterModel, mut out: Vec<ArbiterState>) {
+        out.push(ArbiterState {
+            host_suspended: false,
+            p0_paired: false,
+            p1_paired: false,
+            p0_can_ctrl: false,
+            p1_can_ctrl: false,
+            p0_connected: false,
+            p1_connected: false,
+            lease_holder: 0,
+            held_keys: 0,
+        })
+    }
+
+    fn actions(_m: ArbiterModel, s: ArbiterState, mut out: Vec<ArbiterAction>) {
+        out.push(ArbiterAction.Pair(0, true))
+        out.push(ArbiterAction.Pair(1, true))
+        out.push(ArbiterAction.Pair(1, false))
+        out.push(ArbiterAction.Revoke(0))
+        out.push(ArbiterAction.Revoke(1))
+        out.push(ArbiterAction.Connect(0))
+        out.push(ArbiterAction.Connect(1))
+        out.push(ArbiterAction.Disconnect(0))
+        out.push(ArbiterAction.Disconnect(1))
+        out.push(ArbiterAction.AcquireLease(0))
+        out.push(ArbiterAction.AcquireLease(1))
+        out.push(ArbiterAction.ReleaseLease(0))
+        out.push(ArbiterAction.ReleaseLease(1))
+        out.push(ArbiterAction.ExpireLease)
+        if s.held_keys < 2 {
+            out.push(ArbiterAction.KeyDown(0))
+            out.push(ArbiterAction.KeyDown(1))
+        }
+        if s.held_keys > 0 {
+            out.push(ArbiterAction.KeyUp(0))
+            out.push(ArbiterAction.KeyUp(1))
+        }
+        if s.host_suspended {
+            out.push(ArbiterAction.ResumeHost)
+        } else {
+            out.push(ArbiterAction.SuspendHost)
+        }
+    }
+
+    fn step(_m: ArbiterModel, s: ArbiterState, a: ArbiterAction) -> Option<ArbiterState> {
+        let next = s
+        match a {
+            ArbiterAction.Pair(p, ctrl) => {
+                if p == 0 {
+                    next.p0_paired = true
+                    next.p0_can_ctrl = ctrl
+                    if !ctrl && next.lease_holder == 1 { next.lease_holder = 0; next.held_keys = 0 }
+                } else {
+                    next.p1_paired = true
+                    next.p1_can_ctrl = ctrl
+                    if !ctrl && next.lease_holder == 2 { next.lease_holder = 0; next.held_keys = 0 }
+                }
+                .Some(next)
+            },
+            ArbiterAction.Revoke(p) => {
+                if p == 0 {
+                    next.p0_paired = false
+                    next.p0_can_ctrl = false
+                    next.p0_connected = false
+                    if next.lease_holder == 1 { next.lease_holder = 0; next.held_keys = 0 }
+                } else {
+                    next.p1_paired = false
+                    next.p1_can_ctrl = false
+                    next.p1_connected = false
+                    if next.lease_holder == 2 { next.lease_holder = 0; next.held_keys = 0 }
+                }
+                .Some(next)
+            },
+            ArbiterAction.Connect(p) => {
+                if p == 0 && s.p0_paired { next.p0_connected = true; .Some(next) }
+                else if p == 1 && s.p1_paired { next.p1_connected = true; .Some(next) }
+                else { .None }
+            },
+            ArbiterAction.Disconnect(p) => {
+                if p == 0 {
+                    next.p0_connected = false
+                    if next.lease_holder == 1 { next.lease_holder = 0; next.held_keys = 0 }
+                } else {
+                    next.p1_connected = false
+                    if next.lease_holder == 2 { next.lease_holder = 0; next.held_keys = 0 }
+                }
+                .Some(next)
+            },
+            ArbiterAction.AcquireLease(p) => {
+                if s.host_suspended || !has_ctrl(s, p) { return .None }
+                let id: u8 = p + 1
+                if s.lease_holder != 0 && s.lease_holder != id { return .None }
+                next.lease_holder = id
+                .Some(next)
+            },
+            ArbiterAction.ReleaseLease(p) => {
+                let id: u8 = p + 1
+                if s.lease_holder != id { return .None }
+                next.lease_holder = 0
+                next.held_keys = 0
+                .Some(next)
+            },
+            ArbiterAction.ExpireLease => {
+                if s.lease_holder == 0 { return .None }
+                next.lease_holder = 0
+                next.held_keys = 0
+                .Some(next)
+            },
+            ArbiterAction.KeyDown(p) => {
+                let id: u8 = p + 1
+                if s.host_suspended || s.lease_holder != id || s.held_keys >= 2 { return .None }
+                next.held_keys += 1
+                .Some(next)
+            },
+            ArbiterAction.KeyUp(p) => {
+                let id: u8 = p + 1
+                if s.host_suspended || s.lease_holder != id || s.held_keys == 0 { return .None }
+                next.held_keys -= 1
+                .Some(next)
+            },
+            ArbiterAction.SuspendHost => {
+                next.host_suspended = true
+                next.lease_holder = 0
+                next.held_keys = 0
+                .Some(next)
+            },
+            ArbiterAction.ResumeHost => {
+                next.host_suspended = false
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: ArbiterModel, s: ArbiterState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: No lease or held keys while host is suspended
+        if s.host_suspended && (s.lease_holder != 0 || s.held_keys != 0) {
+            broken.push(verify.FailureId.invariant("suspend_safety", verify.FailureKind.Custom("suspend")))
+        }
+        // Invariant 2: Held keys never exist without an active lease holder
+        if s.lease_holder == 0 && s.held_keys != 0 {
+            broken.push(verify.FailureId.invariant("no_stuck_modifiers", verify.FailureKind.Custom("stuck_keys")))
+        }
+        // Invariant 3: Lease holder MUST be paired, connected, and authorized for input.control
+        if s.lease_holder == 1 && !has_ctrl(s, 0) {
+            broken.push(verify.FailureId.invariant("lease_requires_auth_p0", verify.FailureKind.Custom("auth_p0")))
+        }
+        if s.lease_holder == 2 && !has_ctrl(s, 1) {
+            broken.push(verify.FailureId.invariant("lease_requires_auth_p1", verify.FailureKind.Custom("auth_p1")))
+        }
+        // Invariant 4: Unpaired peer cannot remain connected
+        if (!s.p0_paired && s.p0_connected) || (!s.p1_paired && s.p1_connected) {
+            broken.push(verify.FailureId.invariant("unpaired_cannot_connect", verify.FailureKind.Custom("unpaired")))
+        }
+    }
+}
+
+test "verify: exhaustive state-machine proof of pairing, leases, and modifier reset" {
+    let sp = verify.spec<ArbiterModel, ArbiterState, ArbiterAction>(ArbiterModel {})
+    let _ = sp.explore(verify.ExploreOptions {
+        name: "arbiter_safety",
+        max_states: .Some(50000),
+        max_depth: .None,
+        deadlock: false,
+    })
+}
+
+test "policy store default-deny, pairing, key mismatch, and revocation" {
+    let store = PolicyStore.empty()
+    let peer = TailnetIdentity {
+        node_id: "njkHbnEWB721CNTRL",
+        node_key: "nodekey:aaa",
+        dns_name: "elitebook.alai-discus.ts.net.",
+        user_id: "18292232236861",
+        tailnet_ip: "100.72.199.85",
+        tagged: false,
+    }
+    let want = protocol.CapMask.from_bits(protocol.CAP_MVP_ALL)
+
+    // Default deny before pairing
+    let d0 = store.authorize(peer, want)
+    assert d0 is AuthDecision.Denied { code: protocol.ErrorCode.Unpaired, .. }
+
+    // Pair with screen.view only
+    store.pair_peer(peer, protocol.CapMask.from_bits(protocol.CAP_SCREEN_VIEW), 1000)
+    let d1 = store.authorize(peer, want)
+    assert d1 is AuthDecision.Allowed { granted_caps: protocol.CapMask { bits: 1 } }
+
+    // Node key rotation / spoofing rejected
+    let spoof = TailnetIdentity {
+        node_id: peer.node_id.clone(),
+        node_key: "nodekey:evil",
+        dns_name: peer.dns_name.clone(),
+        user_id: peer.user_id.clone(),
+        tailnet_ip: peer.tailnet_ip.clone(),
+        tagged: false,
+    }
+    let d2 = store.authorize(spoof, want)
+    assert d2 is AuthDecision.Denied { code: protocol.ErrorCode.Unauthorized, .. }
+
+    // JSON round-trip preserves policy
+    let json = store.to_json()
+    let restored = PolicyStore.from_json(json)?
+    let d3 = restored.authorize(peer, want)
+    assert d3 is AuthDecision.Allowed { .. }
+
+    // Revoke immediately blocks
+    assert restored.revoke_peer("njkHbnEWB721CNTRL")
+    let d4 = restored.authorize(peer, want)
+    assert d4 is AuthDecision.Denied { code: protocol.ErrorCode.Unauthorized, .. }
+}
+
+test "session arbiter exclusive lease, dedup, and modifier cleanup" {
+    let a = SessionArbiter.new()
+    let s1 = a.register_session("n1", protocol.CapMask.from_bits(protocol.CAP_MVP_ALL), protocol.ClientKind.Cli)
+    let s2 = a.register_session("n2", protocol.CapMask.from_bits(protocol.CAP_MVP_ALL), protocol.ClientKind.Ui)
+
+    let l1 = a.acquire_lease(s1, 10000, 1000)?
+    // Second peer blocked while lease active
+    assert (try a.acquire_lease(s2, 10000, 2000)).is_err()
+
+    // Request dedup prevents double-click on retry
+    assert a.validate_input(s1, l1.lease_id, 55, 2000)?
+    assert !(a.validate_input(s1, l1.lease_id, 55, 2001)?)
+
+    a.record_key_down(55)
+    a.record_key_down(56)
+    // Disconnect releases all held modifiers
+    let released = a.disconnect_session(s1)
+    assert released.len() == 2
+    assert a.active_lease.is_none()
+
+    // Now s2 can acquire lease
+    let l2 = a.acquire_lease(s2, 5000, 3000)?
+    assert l2.holder_session == s2
+}
+
+test "tailnet ipv4 range check" {
+    assert is_tailnet_ipv4("100.64.0.1")
+    assert is_tailnet_ipv4("100.72.199.85")
+    assert is_tailnet_ipv4("100.127.255.254")
+    assert !is_tailnet_ipv4("100.63.255.255")
+    assert !is_tailnet_ipv4("100.128.0.1")
+    assert !is_tailnet_ipv4("192.168.1.12")
+    assert !is_tailnet_ipv4("127.0.0.1")
+}

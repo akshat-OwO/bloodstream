@@ -1,0 +1,262 @@
+namespace security
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HostState {
+    Active,
+    Suspended,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LeaseState {
+    pub lease_id: u64,
+    pub holder_session: u64,
+    pub expires_at_ms: u64,
+}
+
+pub struct ConnectedSession {
+    pub session_id: u64,
+    pub node_id: str,
+    pub granted_caps: protocol.CapMask,
+    pub client_kind: protocol.ClientKind,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LeaseError {
+    HostSuspended,
+    UnknownSession,
+    CapabilityDenied,
+    LeaseHeld,
+    InvalidLease,
+    Expired,
+}
+
+pub struct SessionArbiter {
+    pub host_state: HostState,
+    pub geometry_rev: u64,
+    pub next_session_id: u64,
+    pub next_lease_id: u64,
+    pub sessions: Vec<ConnectedSession>,
+    pub active_lease: Option<LeaseState>,
+    pub held_keys: Vec<u32>,
+    pub recent_req_ids: Vec<u64>,
+}
+
+pub fn SessionArbiter.new() -> SessionArbiter {
+    SessionArbiter {
+        host_state: HostState.Active,
+        geometry_rev: 1,
+        next_session_id: 1,
+        next_lease_id: 1,
+        sessions: [],
+        active_lease: .None,
+        held_keys: [],
+        recent_req_ids: [],
+    }
+}
+
+pub fn SessionArbiter.register_session(
+    mut a: SessionArbiter,
+    node_id: str,
+    granted_caps: protocol.CapMask,
+    client_kind: protocol.ClientKind,
+) -> u64 {
+    let sid = a.next_session_id
+    a.next_session_id += 1
+    a.sessions.push(ConnectedSession {
+        session_id: sid,
+        node_id: node_id.clone(),
+        granted_caps,
+        client_kind,
+    })
+    sid
+}
+
+pub fn SessionArbiter.clear_held_keys(mut a: SessionArbiter) -> Vec<u32> {
+    let prev = std.mem.replace(mut a.held_keys, [])
+    prev
+}
+
+pub fn SessionArbiter.expire_lease_if_needed(mut a: SessionArbiter, now_ms: u64) -> Vec<u32> {
+    let .Some(lease) = a.active_lease else { return [] }
+    if now_ms >= lease.expires_at_ms {
+        a.active_lease = .None
+        return a.clear_held_keys()
+    }
+    []
+}
+
+pub fn SessionArbiter.disconnect_session(mut a: SessionArbiter, session_id: u64) -> Vec<u32> {
+    a.sessions.retain { s => s.session_id != session_id }
+    let .Some(lease) = a.active_lease else { return [] }
+    if lease.holder_session == session_id {
+        a.active_lease = .None
+        return a.clear_held_keys()
+    }
+    []
+}
+
+pub fn SessionArbiter.revoke_node(mut a: SessionArbiter, node_id: str) -> Vec<u32> {
+    let revoked_holder = false
+    if a.active_lease is .Some(lease) {
+        for i in 0..a.sessions.len() {
+            if a.sessions[i].session_id == lease.holder_session && a.sessions[i].node_id == node_id {
+                revoked_holder = true
+            }
+        }
+    }
+    a.sessions.retain { s => s.node_id != node_id }
+    if revoked_holder {
+        a.active_lease = .None
+        return a.clear_held_keys()
+    }
+    []
+}
+
+pub fn SessionArbiter.update_node_caps(
+    mut a: SessionArbiter,
+    node_id: str,
+    new_caps: protocol.CapMask,
+) -> Vec<u32> {
+    let drop_lease = false
+    for i in 0..a.sessions.len() {
+        if a.sessions[i].node_id == node_id {
+            a.sessions[i].granted_caps = a.sessions[i].granted_caps.intersect(new_caps)
+            if a.active_lease is .Some(lease) {
+                if lease.holder_session == a.sessions[i].session_id && !new_caps.has(protocol.CAP_INPUT_CONTROL) {
+                    drop_lease = true
+                }
+            }
+        }
+    }
+    if drop_lease {
+        a.active_lease = .None
+        return a.clear_held_keys()
+    }
+    []
+}
+
+pub fn SessionArbiter.suspend_host(mut a: SessionArbiter) -> Vec<u32> {
+    a.host_state = HostState.Suspended
+    a.active_lease = .None
+    a.clear_held_keys()
+}
+
+pub fn SessionArbiter.resume_host(mut a: SessionArbiter) {
+    a.host_state = HostState.Active
+}
+
+pub fn SessionArbiter.acquire_lease(
+    mut a: SessionArbiter,
+    session_id: u64,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> LeaseState fails { LeaseError } {
+    let _ = a.expire_lease_if_needed(now_ms)
+    if a.host_state == HostState.Suspended {
+        fail LeaseError.HostSuspended
+    }
+    let found = false
+    let can_control = false
+    for i in 0..a.sessions.len() {
+        if a.sessions[i].session_id == session_id {
+            found = true
+            can_control = a.sessions[i].granted_caps.has(protocol.CAP_INPUT_CONTROL)
+        }
+    }
+    if !found {
+        fail LeaseError.UnknownSession
+    }
+    if !can_control {
+        fail LeaseError.CapabilityDenied
+    }
+    if a.active_lease is .Some(cur) {
+        if cur.holder_session != session_id {
+            fail LeaseError.LeaseHeld
+        }
+    }
+    let clamped_ttl = std.num.clamp(if ttl_ms == 0 { DEFAULT_LEASE_TTL_MS } else { ttl_ms }, 1000, MAX_LEASE_TTL_MS)
+    let lid = a.next_lease_id
+    a.next_lease_id += 1
+    let state = LeaseState {
+        lease_id: lid,
+        holder_session: session_id,
+        expires_at_ms: now_ms + clamped_ttl,
+    }
+    a.active_lease = .Some(state)
+    state
+}
+
+pub fn SessionArbiter.renew_lease(
+    mut a: SessionArbiter,
+    session_id: u64,
+    lease_id: u64,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> LeaseState fails { LeaseError } {
+    let _ = a.expire_lease_if_needed(now_ms)
+    if a.host_state == HostState.Suspended {
+        fail LeaseError.HostSuspended
+    }
+    let .Some(cur) = a.active_lease else { fail LeaseError.Expired }
+    if cur.holder_session != session_id || cur.lease_id != lease_id {
+        fail LeaseError.InvalidLease
+    }
+    let clamped_ttl = std.num.clamp(if ttl_ms == 0 { DEFAULT_LEASE_TTL_MS } else { ttl_ms }, 1000, MAX_LEASE_TTL_MS)
+    let next = LeaseState {
+        lease_id: cur.lease_id,
+        holder_session: cur.holder_session,
+        expires_at_ms: now_ms + clamped_ttl,
+    }
+    a.active_lease = .Some(next)
+    next
+}
+
+pub fn SessionArbiter.release_lease(
+    mut a: SessionArbiter,
+    session_id: u64,
+    lease_id: u64,
+) -> Vec<u32> fails { LeaseError } {
+    let .Some(cur) = a.active_lease else { fail LeaseError.InvalidLease }
+    if cur.holder_session != session_id || cur.lease_id != lease_id {
+        fail LeaseError.InvalidLease
+    }
+    a.active_lease = .None
+    a.clear_held_keys()
+}
+
+pub fn SessionArbiter.validate_input(
+    mut a: SessionArbiter,
+    session_id: u64,
+    lease_id: u64,
+    request_id: u64,
+    now_ms: u64,
+) -> bool fails { LeaseError } {
+    let _ = a.expire_lease_if_needed(now_ms)
+    if a.host_state == HostState.Suspended {
+        fail LeaseError.HostSuspended
+    }
+    let .Some(cur) = a.active_lease else { fail LeaseError.Expired }
+    if cur.holder_session != session_id || cur.lease_id != lease_id {
+        fail LeaseError.InvalidLease
+    }
+    if request_id != 0 {
+        if a.recent_req_ids.contains(request_id) {
+            return false // Duplicate request: do not re-inject
+        }
+        if a.recent_req_ids.len() >= MAX_DEDUP_ENTRIES {
+            let _ = a.recent_req_ids.remove(0) catch { std.NotFound { .. } => 0 }
+        }
+        a.recent_req_ids.push(request_id)
+    }
+    true
+}
+
+pub fn SessionArbiter.record_key_down(mut a: SessionArbiter, keycode: u32) {
+    if !a.held_keys.contains(keycode) {
+        a.held_keys.push(keycode)
+    }
+}
+
+pub fn SessionArbiter.record_key_up(mut a: SessionArbiter, keycode: u32) {
+    a.held_keys.retain { k => k != keycode }
+}
