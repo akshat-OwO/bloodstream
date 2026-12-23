@@ -6,7 +6,7 @@
 
 ## Pinned Toolchain
 
-- **Compiler:** Blood `v0.0.19` (pre-alpha; pinned per workspace; no backward compatibility assumed before 1.0).
+- **Compiler:** Blood `v0.0.20` (pre-alpha; pinned per workspace; no backward compatibility assumed before 1.0).
 - **Build Prerequisites:**
   - **macOS (arm64, macOS 15+):** Xcode Command Line Tools 16.3+.
   - **Linux (x86-64-v3 / arm64):** glibc 2.27+, Clang 16+ (Clang 19+ for `pkg/ui`). Set `BLOOD_CPU=generic` for older CPUs if needed.

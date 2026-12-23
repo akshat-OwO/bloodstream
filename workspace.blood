@@ -11,5 +11,5 @@ Workspace {
         "apps/bloodstreamd",
         "apps/bloodstream_ui",
     ]
-    toolchain: "0.0.19"
+    toolchain: "0.0.20"
 }

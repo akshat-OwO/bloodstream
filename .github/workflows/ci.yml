@@ -47,15 +47,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld libx11-dev libxtst-dev
 
-      - name: Install Blood 0.0.19
+      - name: Install Blood 0.0.20
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           rm -f install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Verify Blood version
-        run: blood --version
+      - name: Fetch locked dependencies and verify Blood version
+        run: |
+          blood --version
+          blood pkg fetch
 
       - name: Check workspace and run verification suite (tests + pkg/verify)
         env:
