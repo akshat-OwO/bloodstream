@@ -1,0 +1,188 @@
+namespace platform
+
+pub fn linux_release_keys(keycodes: Vec<u32>) needs { std.sys.Env, LinuxX11Sys } {
+    if !(std.os.target() is .Linux) { return }
+    if is_wayland() { return }
+    let dpy = LinuxX11Sys.open_display(.None)
+    if dpy == 0 { return }
+    defer { let _ = LinuxX11Sys.close_display(dpy) }
+    for kc in keycodes {
+        let _ = LinuxX11Sys.fake_key(dpy, kc, 0, 0)
+    }
+    let _ = LinuxX11Sys.flush(dpy)
+}
+
+pub fn linux_cursor_pos() -> protocol.CursorUpdateMsg needs { std.sys.Env, std.sys.Process } {
+    if !(std.os.target() is .Linux) || !is_wayland() {
+        return protocol.CursorUpdateMsg {
+            surface_id: 0, x: 0, y: 0, visible: true, shape: protocol.CursorShape.Arrow,
+        }
+    }
+    let cmd = std.sys.command("hyprctl")
+    std.sys.arg(mut cmd, "cursorpos")
+    std.sys.timeout(mut cmd, 1000000000)
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else {
+        return protocol.CursorUpdateMsg {
+            surface_id: 0, x: 0, y: 0, visible: true, shape: protocol.CursorShape.Arrow,
+        }
+    }
+    let text = std.text.from_utf8_slice(out.stdout) catch { std.Malformed { .. } => "" }
+    let parts = text.trim().split(",")
+    if parts.len() != 2 {
+        return protocol.CursorUpdateMsg {
+            surface_id: 0, x: 0, y: 0, visible: true, shape: protocol.CursorShape.Arrow,
+        }
+    }
+    let x = (std.num.parse_i64(parts[0].trim()) catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }).to_i32()
+    let y = (std.num.parse_i64(parts[1].trim()) catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }).to_i32()
+    protocol.CursorUpdateMsg {
+        surface_id: 0, x, y, visible: true, shape: protocol.CursorShape.Arrow,
+    }
+}
+
+pub fn linux_hw_codecs() -> protocol.HardwareCodecCaps needs { std.sys.Fs } {
+    let has_dri = std.sys.Fs.exists("/dev/dri/renderD128") catch {
+        std.sys.IoError { .. } => false,
+    }
+    let has_va = std.sys.Fs.exists("/usr/lib/libva.so.2") catch {
+        std.sys.IoError { .. } => false,
+    }
+    let va = has_dri && has_va
+    protocol.HardwareCodecCaps {
+        videotoolbox: false,
+        vaapi: va,
+        h264: va,
+        hevc: va,
+    }
+}
+
+pub fn linux_list_windows() -> Vec<protocol.WindowInfo> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
+    if !is_wayland() { return [] }
+    let cmd = std.sys.command("hyprctl")
+    std.sys.arg(mut cmd, "clients")
+    std.sys.arg(mut cmd, "-j")
+    std.sys.timeout(mut cmd, 2000000000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "hyprctl clients failed" },
+        std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "hyprctl clients non-zero" },
+    }
+    let cur = std.json.Cursor.new(out.stdout)
+    let wins = Vec.new<protocol.WindowInfo>()
+    let idx: u64 = 1
+    loop {
+        let el_opt = cur.next_elem() catch { std.json.Bad { .. } => break () }
+        let .Some(w) = el_opt else { break () }
+        let title = w.str_or("title", "") catch { std.json.Bad { .. } => "" }
+        let app = w.str_or("class", "") catch { std.json.Bad { .. } => "" }
+        let hidden = w.bool_or("hidden", false) catch { std.json.Bad { .. } => false }
+        let (x, y) = parse_pair_i32(w, "at")
+        let (ww, wh) = parse_pair_u32(w, "size")
+        wins.push(protocol.WindowInfo {
+            id: idx,
+            title,
+            app_name: app,
+            x,
+            y,
+            w: ww,
+            h: wh,
+            focused: idx == 1,
+            minimized: hidden,
+        })
+        idx += 1
+    }
+    wins
+}
+
+fn parse_pair_i32(obj: std.json.Cursor, key: str) -> (i32, i32) {
+    let arr_opt = obj.opt_field(key) catch { std.json.Bad { .. } => return (0, 0) }
+    let .Some(arr) = arr_opt else { return (0, 0) }
+    let a = arr.index(0) catch { std.json.Bad { .. } => return (0, 0) }
+    let b = arr.index(1) catch { std.json.Bad { .. } => return (0, 0) }
+    let x = (a.as_i64() catch { std.json.Bad { .. } => 0 }).to_i32()
+    let y = (b.as_i64() catch { std.json.Bad { .. } => 0 }).to_i32()
+    (x, y)
+}
+
+fn parse_pair_u32(obj: std.json.Cursor, key: str) -> (u32, u32) {
+    let arr_opt = obj.opt_field(key) catch { std.json.Bad { .. } => return (0, 0) }
+    let .Some(arr) = arr_opt else { return (0, 0) }
+    let a = arr.index(0) catch { std.json.Bad { .. } => return (0, 0) }
+    let b = arr.index(1) catch { std.json.Bad { .. } => return (0, 0) }
+    let x = (a.as_u64() catch { std.json.Bad { .. } => 0 }).to_u32()
+    let y = (b.as_u64() catch { std.json.Bad { .. } => 0 }).to_u32()
+    (x, y)
+}
+
+pub fn linux_read_a11y() -> protocol.A11yTreeReplyMsg needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let wins = linux_list_windows()?
+    let nodes = Vec.with_capacity<protocol.A11yNode>(wins.len())
+    let app = "desktop"
+    for w in wins {
+        if w.focused && !w.app_name.is_empty() {
+            app = w.app_name.clone()
+        }
+        nodes.push(protocol.A11yNode {
+            id: "win-${w.id}",
+            role: "window",
+            title: w.title.clone(),
+            value: w.app_name.clone(),
+            x: w.x,
+            y: w.y,
+            w: w.w,
+            h: w.h,
+            focused: w.focused,
+            enabled: !w.minimized,
+        })
+    }
+    protocol.A11yTreeReplyMsg { app_name: app, nodes: move nodes }
+}
+
+pub fn linux_clipboard_read() -> str needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let cmd = if is_wayland() {
+        let c = std.sys.command("wl-paste")
+        std.sys.arg(mut c, "--no-newline")
+        c
+    } else {
+        let c = std.sys.command("xclip")
+        std.sys.arg(mut c, "-o")
+        std.sys.arg(mut c, "-selection")
+        std.sys.arg(mut c, "clipboard")
+        c
+    }
+    std.sys.timeout(mut cmd, 2000000000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "clipboard read failed" },
+        std.sys.Nonzero { .. } => return "",
+    }
+    std.text.from_utf8_slice(out.stdout) catch {
+        std.Malformed { .. } => fail Error.CaptureFailed { detail: "clipboard is not valid UTF-8" },
+    }
+}
+
+pub fn linux_clipboard_write(text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let tmp = "/tmp/bloodstream_clip.txt"
+    std.sys.write_text(tmp, text) catch {
+        std.sys.IoError { .. } => fail Error.InputFailed { detail: "failed staging clipboard file" },
+    }
+    let sh_cmd = if is_wayland() {
+        "wl-copy < /tmp/bloodstream_clip.txt && rm -f /tmp/bloodstream_clip.txt"
+    } else {
+        "xclip -selection clipboard < /tmp/bloodstream_clip.txt && rm -f /tmp/bloodstream_clip.txt"
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, sh_cmd)
+    std.sys.timeout(mut cmd, 2000000000)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.InputFailed { detail: "clipboard write failed" },
+        std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "clipboard write non-zero" },
+    }
+}

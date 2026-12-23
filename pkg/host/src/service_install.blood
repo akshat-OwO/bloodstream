@@ -1,0 +1,106 @@
+namespace host
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceInstallResult {
+    pub os: str,
+    pub unit_path: str,
+    pub binary_path: str,
+    pub installed: bool,
+    pub hint: str,
+}
+
+pub fn macos_launch_agent_plist(bin_path: str, log_dir: str) -> str {
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.bloodstream.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$bin_path</string>
+  </array>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>$log_dir/bloodstreamd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>$log_dir/bloodstreamd.err.log</string>
+</dict>
+</plist>
+"""
+}
+
+pub fn linux_systemd_user_unit(bin_path: str) -> str {
+    """
+[Unit]
+Description=Bloodstream User-Session Remote Workspace Host
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=$bin_path
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+"""
+}
+
+pub fn install_user_service(bin_path: str) -> ServiceInstallResult needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    if std.os.target() == std.os.Os.MacOs {
+        let dir = std.path.join(home, "Library/LaunchAgents")
+        let log_dir = std.path.join(home, "Library/Logs/bloodstream")
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => fail Error.Config { detail: "cannot create $dir" },
+        }
+        std.sys.Fs.make_dir_all(log_dir) catch {
+            std.sys.IoError { .. } => fail Error.Config { detail: "cannot create $log_dir" },
+        }
+        let plist_path = std.path.join(dir, "dev.bloodstream.agent.plist")
+        let body = macos_launch_agent_plist(bin_path, log_dir)
+        std.sys.write_text(plist_path, body) catch {
+            std.sys.IoError { .. } => fail Error.Config { detail: "cannot write $plist_path" },
+        }
+        return ServiceInstallResult {
+            os: "macos",
+            unit_path: plist_path.clone(),
+            binary_path: bin_path.clone(),
+            installed: true,
+            hint: "launchctl bootstrap gui/$(id -u) $plist_path",
+        }
+    }
+    let dir = std.path.join(home, ".config/systemd/user")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Error.Config { detail: "cannot create $dir" },
+    }
+    let unit_path = std.path.join(dir, "bloodstreamd.service")
+    let body = linux_systemd_user_unit(bin_path)
+    std.sys.write_text(unit_path, body) catch {
+        std.sys.IoError { .. } => fail Error.Config { detail: "cannot write $unit_path" },
+    }
+    ServiceInstallResult {
+        os: "linux",
+        unit_path: unit_path.clone(),
+        binary_path: bin_path.clone(),
+        installed: true,
+        hint: "systemctl --user daemon-reload && systemctl --user enable --now bloodstreamd.service",
+    }
+}
+
+pub fn user_service_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    if std.os.target() == std.os.Os.MacOs {
+        std.path.join(home, "Library/LaunchAgents/dev.bloodstream.agent.plist")
+    } else {
+        std.path.join(home, ".config/systemd/user/bloodstreamd.service")
+    }
+}

@@ -1,13 +1,14 @@
 #!/bin/sh
-# Installs bloodstream (bloodstream CLI, bloodstreamd host service, and bloodstream_ui on macOS)
+# Installs bloodstream (bloodstream CLI, bloodstreamd host service, and native GPU UI app)
 # from a GitHub Release.
 #
 #   curl -fsSL https://raw.githubusercontent.com/akshat-OwO/bloodstream/main/install.sh | sh
 #
 # Environment:
-#   BLOODSTREAM_VERSION       release to install, for example 0.1.0 (default: the latest release)
+#   BLOODSTREAM_VERSION       release to install, for example 0.2.0 (default: the latest release)
 #   BLOODSTREAM_INSTALL_DIR   directory for binaries (default: ~/.local/bin)
 #   BLOODSTREAM_DOWNLOAD_URL  base URL holding the release assets (default: the GitHub Release)
+#   BLOODSTREAM_NO_UI         set to 1 to skip installing the Linux/macOS native UI bundle
 #
 # Supported: macOS (arm64) and Linux (x86_64, arm64).
 
@@ -73,6 +74,19 @@ install_bin() {
   mv -f "${dst_dir}/.${name}.tmp.$$" "${dst_dir}/${name}"
 }
 
+verify_and_extract() {
+  base_url="$1"
+  archive_name="$2"
+  dest_dir="$3"
+  download "${base_url}/${archive_name}" "${dest_dir}/${archive_name}"
+  download "${base_url}/${archive_name}.sha256" "${dest_dir}/${archive_name}.sha256"
+  expected="$(cut -d ' ' -f 1 <"${dest_dir}/${archive_name}.sha256")"
+  actual="$(sha256_of "${dest_dir}/${archive_name}")"
+  [ -n "$expected" ] && [ "$expected" = "$actual" ] ||
+    die "checksum mismatch for ${archive_name} (expected ${expected}, got ${actual})"
+  tar -xzf "${dest_dir}/${archive_name}" -C "${dest_dir}"
+}
+
 main() {
   target="$(detect_target)"
   version="${BLOODSTREAM_VERSION:-}"
@@ -92,15 +106,7 @@ main() {
   trap 'exit 1' INT TERM
 
   say "downloading ${base}/${archive}"
-  download "${base}/${archive}" "${tmp}/${archive}"
-  download "${base}/${archive}.sha256" "${tmp}/${archive}.sha256"
-
-  expected="$(cut -d ' ' -f 1 <"${tmp}/${archive}.sha256")"
-  actual="$(sha256_of "${tmp}/${archive}")"
-  [ -n "$expected" ] && [ "$expected" = "$actual" ] ||
-    die "checksum mismatch for ${archive} (expected ${expected}, got ${actual})"
-
-  tar -xzf "${tmp}/${archive}" -C "$tmp"
+  verify_and_extract "$base" "$archive" "$tmp"
   mkdir -p "$install_dir"
 
   [ -f "${tmp}/bloodstream" ] || die "archive missing bloodstream binary"
@@ -110,9 +116,34 @@ main() {
   install_bin "${tmp}/bloodstreamd" "$install_dir" "bloodstreamd"
 
   extras=""
-  if [ -f "${tmp}/bloodstream_ui" ]; then
-    install_bin "${tmp}/bloodstream_ui" "$install_dir" "bloodstream_ui"
-    extras=", bloodstream_ui"
+  if [ "${BLOODSTREAM_NO_UI:-0}" != "1" ]; then
+    if [ -f "${tmp}/bloodstream_ui" ]; then
+      install_bin "${tmp}/bloodstream_ui" "$install_dir" "bloodstream_ui"
+      extras=", bloodstream_ui"
+    fi
+    if [ -d "${tmp}/Bloodstream.app" ]; then
+      app_dest="${HOME}/Applications/Bloodstream.app"
+      mkdir -p "${HOME}/Applications"
+      rm -rf "${app_dest}"
+      cp -R "${tmp}/Bloodstream.app" "${app_dest}"
+      extras="${extras}, ~/Applications/Bloodstream.app"
+    fi
+    # Optional Linux native UI package (desktop icon + .desktop launcher + bloodstream_ui)
+    if [ "$target" = "x86_64-unknown-linux-gnu" ] && [ ! -f "${tmp}/bloodstream_ui" ]; then
+      ui_tmp="${tmp}/linux-ui"
+      mkdir -p "$ui_tmp"
+      if verify_and_extract "$base" "bloodstream-ui-${target}.tar.gz" "$ui_tmp" 2>/dev/null; then
+        if [ -f "${ui_tmp}/bloodstream_ui" ]; then
+          install_bin "${ui_tmp}/bloodstream_ui" "$install_dir" "bloodstream_ui"
+          extras="${extras}, bloodstream_ui"
+        fi
+        if [ -f "${ui_tmp}/bloodstream.desktop" ]; then
+          mkdir -p "${HOME}/.local/share/applications" "${HOME}/.local/share/icons/hicolor/256x256/apps"
+          cp "${ui_tmp}/bloodstream.desktop" "${HOME}/.local/share/applications/bloodstream.desktop"
+          [ -f "${ui_tmp}/bloodstream.png" ] && cp "${ui_tmp}/bloodstream.png" "${HOME}/.local/share/icons/hicolor/256x256/apps/bloodstream.png"
+        fi
+      fi
+    fi
   fi
 
   installed="$("${install_dir}/bloodstream" --version)" || die "installed binary failed to execute"
@@ -123,8 +154,7 @@ main() {
     *) say "${install_dir} is not on your PATH; add: export PATH=\"${install_dir}:\$PATH\"" ;;
   esac
 
-  say "next: run 'bloodstream doctor' to verify Tailscale and OS permissions"
-  say "host: run 'bloodstreamd' in your graphical session, then pair peers with 'bloodstream peers pair <peer>'"
+  say "next: run 'bloodstream doctor' and 'bloodstream service install' to configure your host session"
 }
 
 main "$@"

@@ -1,8 +1,5 @@
-# Publishes bloodstream prebuilt binaries and a GitHub Release with generated notes.
-#
-# Triggered via workflow_dispatch (version + dry_run). A real release runs the full CI gate on
-# the exact commit being released, builds verified tarballs + .sha256 checksums for macOS arm64
-# and Linux x86_64/arm64, pushes the git tag, and creates the GitHub Release via `gh release`.
+# Publishes bloodstream prebuilt binaries (macOS signed .app + CLI/daemon, Linux x64/arm64 CLI/daemon,
+# and Linux x64 native GPU UI) and a GitHub Release with generated notes.
 
 name: Release
 
@@ -10,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release, for example 0.1.0 or 0.2.0-alpha.1"
+        description: "Version to release, for example 0.2.0 or 0.2.0-alpha.1"
         required: true
         type: string
       dry_run:
@@ -111,6 +108,7 @@ jobs:
           blood build --release bloodstreamd.main -o dist/bin/bloodstreamd
           if [ "${{ matrix.build_ui }}" = "true" ]; then
             blood build --release bloodstream_ui.main -o dist/bin/bloodstream_ui
+            bash scripts/package-macos-app.sh dist/bin "${{ needs.preflight.outputs.version }}"
           fi
           ./dist/bin/bloodstream --version
           ./dist/bin/bloodstreamd --version
@@ -130,6 +128,7 @@ jobs:
       - name: Smoke-test install.sh against local archive
         run: |
           smoke_dir="$(mktemp -d)"
+          BLOODSTREAM_NO_UI=1 \
           BLOODSTREAM_DOWNLOAD_URL="file://${PWD}/dist/archives" \
           BLOODSTREAM_INSTALL_DIR="${smoke_dir}" \
             sh install.sh
@@ -141,9 +140,61 @@ jobs:
           name: archive-${{ matrix.target }}
           path: dist/archives/bloodstream-${{ matrix.target }}.tar.gz*
 
+  build-linux-ui:
+    name: Build Linux UI (x86_64-unknown-linux-gnu)
+    needs: [preflight, quality]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp release version
+        run: bash scripts/release/stamp-version.sh "${{ needs.preflight.outputs.version }}"
+
+      - name: Install Clang 19, Wayland/XCB/Font/Vulkan dev libs, and wgpu-native
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19 lld-19 libwayland-dev libxcb1-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev libvulkan-dev libx11-dev libxtst-dev unzip
+          WGPU_URL="$(curl -fsSL https://api.github.com/repos/gfx-rs/wgpu-native/releases | grep -oE 'https://github\.com/gfx-rs/wgpu-native/releases/download/v29[^"]*linux-x86_64-release\.zip' | head -n 1 || true)"
+          if [ -z "$WGPU_URL" ]; then
+            WGPU_URL="$(curl -fsSL https://api.github.com/repos/gfx-rs/wgpu-native/releases/latest | grep -oE 'https://github\.com/gfx-rs/wgpu-native/releases/download/[^"]*linux-x86_64-release\.zip' | head -n 1)"
+          fi
+          echo "Downloading wgpu-native from ${WGPU_URL}"
+          curl -fsSL "$WGPU_URL" -o /tmp/wgpu.zip
+          sudo unzip -oq /tmp/wgpu.zip -d /usr/local
+          sudo ldconfig
+
+      - name: Install Blood 0.0.20 and fetch locked dependencies
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          rm -f /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" pkg fetch
+
+      - name: Build Linux bloodstream_ui and package desktop bundle
+        env:
+          BLOOD_CC: clang-19
+          BLOOD_CPU: generic
+        run: |
+          mkdir -p dist/linux-ui dist/archives
+          blood build --release bloodstream_ui.main -o dist/linux-ui/bloodstream_ui
+          bash scripts/package-linux-desktop.sh dist/linux-ui
+          archive="bloodstream-ui-x86_64-unknown-linux-gnu.tar.gz"
+          tar -czf "dist/archives/${archive}" -C dist/linux-ui .
+          (cd dist/archives && sha256sum "${archive}" > "${archive}.sha256")
+          cat "dist/archives/${archive}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-ui-x86_64-unknown-linux-gnu
+          path: dist/archives/bloodstream-ui-x86_64-unknown-linux-gnu.tar.gz*
+
   publish:
     name: Publish GitHub Release
-    needs: [preflight, build]
+    needs: [preflight, build, build-linux-ui]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

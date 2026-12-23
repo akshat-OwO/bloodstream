@@ -22,7 +22,7 @@ fn log_line(msg: str) needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, tailscale.Live, platform.Live } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tailscale.Live, platform.Live } {
         let args = std.os.args()
         if !args.is_empty() && (args[0] == "--version" || args[0] == "-V" || args[0] == "version") {
             log_line("bloodstreamd ${protocol.APP_VERSION}")
@@ -97,7 +97,7 @@ pub fn main() -> u8 {
             host_name: st.self_node.host_name.clone(),
             allow_loopback_test: false,
         }
-        let rt = host.HostRuntime.new(move cfg, move policy)
+        let rt = host.Runtime.new(move cfg, move policy)
         let served: u64 = 0
         loop {
             let conn_fd = std.sys.Net.accept(listener) catch {

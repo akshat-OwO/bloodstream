@@ -126,9 +126,9 @@ pub fn probe_host() -> PermissionReport needs { std.sys.Env, MacSys, LinuxX11Sys
     }
 }
 
-pub fn list_surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> needs { std.sys.Env, std.sys.Process, MacSys, LinuxX11Sys } fails { Error } {
+pub fn list_surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> needs { std.sys.Env, std.sys.Process, MacSys, MacExtraSys, LinuxX11Sys } fails { Error } {
     if std.os.target() == std.os.Os.MacOs {
-        mac_list_surfaces(geometry_rev)?
+        mac_list_all_surfaces(geometry_rev)?
     } else if std.os.target() == std.os.Os.Linux {
         linux_list_surfaces(geometry_rev)?
     } else {
@@ -141,6 +141,76 @@ pub fn capture_surface(surface_id: u32) -> media.FrameBuffer needs { std.sys.Env
         mac_capture_surface(surface_id)?
     } else if std.os.target() == std.os.Os.Linux {
         linux_capture_surface(surface_id)?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub fn release_keys(keycodes: Vec<u32>) needs { std.sys.Env, MacSys, LinuxX11Sys } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_release_keys(keycodes)
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_release_keys(keycodes)
+    }
+}
+
+pub fn cursor_position() -> protocol.CursorUpdateMsg needs { std.sys.Env, std.sys.Process, MacSys, MacExtraSys } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_cursor_pos()
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_cursor_pos()
+    } else {
+        protocol.CursorUpdateMsg {
+            surface_id: 0, x: 0, y: 0, visible: false, shape: protocol.CursorShape.Hidden,
+        }
+    }
+}
+
+pub fn hardware_codecs() -> protocol.HardwareCodecCaps needs { std.sys.Fs } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_hw_codecs()
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_hw_codecs()
+    } else {
+        protocol.HardwareCodecCaps {}
+    }
+}
+
+pub fn list_windows() -> Vec<protocol.WindowInfo> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_list_windows()?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_list_windows()?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub fn read_a11y_tree() -> protocol.A11yTreeReplyMsg needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_read_a11y()?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_read_a11y()?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub fn clipboard_read() -> str needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_clipboard_read()?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_clipboard_read()?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub fn clipboard_write(text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_clipboard_write(text)?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_clipboard_write(text)?
     } else {
         fail Error.UnsupportedOs
     }
@@ -199,9 +269,16 @@ pub service HostPlatform {
     ) fails { Error };
     fn key(chord: KeyChord, phase: KeyPhase) fails { Error };
     fn text(s: str) fails { Error };
+    fn release_keys(keycodes: Vec<u32>);
+    fn cursor() -> protocol.CursorUpdateMsg;
+    fn hw_codecs() -> protocol.HardwareCodecCaps;
+    fn windows() -> Vec<protocol.WindowInfo> fails { Error };
+    fn a11y() -> protocol.A11yTreeReplyMsg fails { Error };
+    fn clip_read() -> str fails { Error };
+    fn clip_write(s: str) fails { Error };
 }
 
-pub layer Live: HostPlatform needs { std.sys.Env, std.sys.Fs, std.sys.Process, MacSys, LinuxX11Sys } {
+pub layer Live: HostPlatform needs { std.sys.Env, std.sys.Fs, std.sys.Process, MacSys, MacExtraSys, LinuxX11Sys } {
     fn probe() -> PermissionReport { probe_host() }
     fn surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> fails { Error } { list_surfaces(geometry_rev)? }
     fn capture(surface_id: u32) -> media.FrameBuffer fails { Error } { capture_surface(surface_id)? }
@@ -218,4 +295,11 @@ pub layer Live: HostPlatform needs { std.sys.Env, std.sys.Fs, std.sys.Process, M
     }
     fn key(chord: KeyChord, phase: KeyPhase) fails { Error } { inject_key(chord, phase)? }
     fn text(s: str) fails { Error } { inject_text(s)? }
+    fn release_keys(keycodes: Vec<u32>) { release_keys(keycodes) }
+    fn cursor() -> protocol.CursorUpdateMsg { cursor_position() }
+    fn hw_codecs() -> protocol.HardwareCodecCaps { hardware_codecs() }
+    fn windows() -> Vec<protocol.WindowInfo> fails { Error } { list_windows()? }
+    fn a11y() -> protocol.A11yTreeReplyMsg fails { Error } { read_a11y_tree()? }
+    fn clip_read() -> str fails { Error } { clipboard_read()? }
+    fn clip_write(s: str) fails { Error } { clipboard_write(s)? }
 }

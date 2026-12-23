@@ -134,6 +134,9 @@ pub fn cmd_peers(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Env, std
             std.Malformed { .. } => return emit_error(json_mode, EXIT_USAGE, "BAD_CAPS", "invalid --caps value: $caps_str", false),
         }
         store.pair_peer(who, caps, 1)
+        if flag_value(args, "--files-root") is .Some(froot) {
+            let _ = store.set_files_root(who.node_id, froot)
+        }
         host.save_policy(store) catch {
             _ => return emit_error(json_mode, EXIT_TRANSPORT, "POLICY_SAVE", "failed to persist peers.json", false),
         }

@@ -1,0 +1,230 @@
+namespace host
+
+fn handle_windows(
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+) needs { std.sys.Net, platform.HostPlatform } {
+    if !granted.has(protocol.CAP_WINDOWS_INSPECT) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "windows.inspect not granted")
+        return
+    }
+    let wins = platform.HostPlatform.windows() catch {
+        _ => { send_reject(fd, protocol.ErrorCode.Internal, "window inspection failed"); return },
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.WindowListReply,
+        protocol.WindowListReplyMsg { windows: move wins },
+    ) catch { _ => () }
+}
+
+fn handle_a11y(
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+) needs { std.sys.Net, platform.HostPlatform } {
+    if !granted.has(protocol.CAP_A11Y_READ) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "accessibility.read not granted")
+        return
+    }
+    let tree = platform.HostPlatform.a11y() catch {
+        platform.Error.PermissionDenied { detail } => {
+            send_reject(fd, protocol.ErrorCode.PermissionMissing, detail)
+            return
+        },
+        _ => { send_reject(fd, protocol.ErrorCode.Internal, "accessibility read failed"); return },
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.A11yTreeReply,
+        tree,
+    ) catch { _ => () }
+}
+
+fn handle_clipboard_read(
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+) needs { std.sys.Net, platform.HostPlatform } {
+    if !granted.has(protocol.CAP_CLIPBOARD_READ) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "clipboard.read not granted")
+        return
+    }
+    let text = platform.HostPlatform.clip_read() catch {
+        _ => { send_reject(fd, protocol.ErrorCode.Internal, "clipboard read failed"); return },
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.ClipboardReply,
+        protocol.ClipboardReplyMsg { text },
+    ) catch { _ => () }
+}
+
+fn handle_clipboard_write(
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+    frame: protocol.DecodedFrame,
+) needs { std.sys.Net, platform.HostPlatform } {
+    if !granted.has(protocol.CAP_CLIPBOARD_WRITE) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "clipboard.write not granted")
+        return
+    }
+    let req = client.decode_json<protocol.ClipboardWriteMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad ClipboardWrite"); return },
+    }
+    platform.HostPlatform.clip_write(req.text) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.Internal, "clipboard write failed"); return },
+    }
+    send_action_ok(fd, 0, protocol.ActionOutcome.Observed, "clipboard updated")
+}
+
+fn handle_file_list(
+    rt: Runtime,
+    node_id: str,
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+    frame: protocol.DecodedFrame,
+) needs { std.sys.Fs, std.sys.Net } {
+    if !granted.has(protocol.CAP_FILES_READ) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "files.read not granted")
+        return
+    }
+    let req = client.decode_json<protocol.FileListReqMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad FileListReq"); return },
+    }
+    let root = rt.policy.files_root_for(node_id)
+    let full = security.resolve_jailed_path(root, req.rel_path) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.PathDenied, "path denied by host files_root jail"); return },
+    }
+    let dir_entries = std.sys.Fs.list(full) catch {
+        std.sys.IoError { .. } => { send_reject(fd, protocol.ErrorCode.Internal, "cannot list directory"); return },
+    }
+    let entries = Vec.with_capacity<protocol.FileEntry>(dir_entries.len())
+    for e in dir_entries {
+        entries.push(protocol.FileEntry {
+            name: e.name.clone(),
+            is_dir: e.kind == std.sys.FileKind.Dir,
+            size_bytes: 0,
+        })
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.FileReply,
+        protocol.FileReplyMsg { path: req.rel_path, entries: move entries },
+    ) catch { _ => () }
+}
+
+fn handle_file_read(
+    rt: Runtime,
+    node_id: str,
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+    frame: protocol.DecodedFrame,
+) needs { std.sys.Fs, std.sys.Net } {
+    if !granted.has(protocol.CAP_FILES_READ) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "files.read not granted")
+        return
+    }
+    let req = client.decode_json<protocol.FileReadReqMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad FileReadReq"); return },
+    }
+    let root = rt.policy.files_root_for(node_id)
+    let full = security.resolve_jailed_path(root, req.rel_path) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.PathDenied, "path denied by host files_root jail"); return },
+    }
+    let data = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => { send_reject(fd, protocol.ErrorCode.Internal, "cannot read file"); return },
+    }
+    if data.len() > protocol.MAX_FILE_TRANSFER {
+        send_reject(fd, protocol.ErrorCode.OutOfBounds, "file exceeds max transfer limit")
+        return
+    }
+    let b64 = std.enc.base64_str(data, std.enc.Base64.Standard)
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.FileReply,
+        protocol.FileReplyMsg { path: req.rel_path, content_b64: b64 },
+    ) catch { _ => () }
+}
+
+fn handle_file_write(
+    rt: Runtime,
+    node_id: str,
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+    frame: protocol.DecodedFrame,
+) needs { std.sys.Fs, std.sys.Net } {
+    if !granted.has(protocol.CAP_FILES_WRITE) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "files.write not granted")
+        return
+    }
+    let req = client.decode_json<protocol.FileWriteReqMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad FileWriteReq"); return },
+    }
+    let root = rt.policy.files_root_for(node_id)
+    let full = security.resolve_jailed_path(root, req.rel_path) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.PathDenied, "path denied by host files_root jail"); return },
+    }
+    let bytes = std.enc.base64_decode_vec(req.content_b64, std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad base64 content"); return },
+    }
+    if bytes.len() > protocol.MAX_FILE_TRANSFER {
+        send_reject(fd, protocol.ErrorCode.OutOfBounds, "file exceeds max transfer limit")
+        return
+    }
+    let n = bytes.len()
+    std.sys.Fs.write(full, bytes) catch {
+        std.sys.IoError { .. } => { send_reject(fd, protocol.ErrorCode.Internal, "cannot write file"); return },
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.FileReply,
+        protocol.FileReplyMsg { path: req.rel_path, bytes_written: n },
+    ) catch { _ => () }
+}
+
+fn handle_exec(
+    fd: std.os.Fd,
+    granted: protocol.CapMask,
+    frame: protocol.DecodedFrame,
+) needs { std.sys.Net, std.sys.Process } {
+    if !granted.has(protocol.CAP_PROCESS_EXEC) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "process.exec not granted")
+        return
+    }
+    let req = client.decode_json<protocol.ExecReqMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad ExecReq"); return },
+    }
+    if req.program.is_empty() {
+        send_reject(fd, protocol.ErrorCode.MalformedFrame, "empty program name")
+        return
+    }
+    let cmd = std.sys.command(req.program)
+    for a in req.args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !req.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, req.cwd)
+    }
+    let timeout_ns = std.num.clamp(req.timeout_ms, 500, 60000) * 1000000
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let reply = match move out_opt {
+        .Some(out) => {
+            let so = std.text.from_utf8_slice(out.stdout) catch { std.Malformed { .. } => "<binary stdout>" }
+            let se = std.text.from_utf8_slice(out.stderr) catch { std.Malformed { .. } => "<binary stderr>" }
+            protocol.ExecReplyMsg { exit_code: 0, stdout: so, stderr: se, timed_out: false }
+        },
+        .None => protocol.ExecReplyMsg { exit_code: 1, stdout: "", stderr: "command exited non-zero or timed out", timed_out: false },
+    }
+    let _ = client.send_json(
+        fd,
+        protocol.ChannelKind.Control,
+        protocol.MsgType.ExecReply,
+        reply,
+    ) catch { _ => () }
+}

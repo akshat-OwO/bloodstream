@@ -119,19 +119,25 @@ fn print_help() needs { std.sys.Stdio } {
     write_line("")
     write_line("Usage:")
     write_line("  bloodstream doctor [--json]")
+    write_line("  bloodstream service install|status [--bin <path>] [--json]")
     write_line("  bloodstream devices [--json]")
-    write_line("  bloodstream peers list|pair <peer> [--caps screen.view,input.control]|revoke <node-id> [--json]")
+    write_line("  bloodstream peers list|pair <peer> [--caps ...] [--files-root <dir>]|revoke <node-id> [--json]")
     write_line("  bloodstream displays <peer> [--port 47812] [--json]")
-    write_line("  bloodstream screenshot <peer> --output <path.png> [--max-width N] [--codec png|jpeg] [--json]")
-    write_line("  bloodstream click <peer> --x N --y N [--button left|right|middle] [--count 1] [--json]")
-    write_line("  bloodstream move <peer> --x N --y N [--json]")
+    write_line("  bloodstream screenshot <peer> --output <path.png> [--display N] [--max-width N] [--codec png|jpeg] [--json]")
+    write_line("  bloodstream control acquire|renew|release <peer> [--ttl 30000] [--lease <id>] [--json]")
+    write_line("  bloodstream click|move|scroll <peer> --x N --y N [--button left|right|middle] [--count 1] [--json]")
     write_line("  bloodstream type <peer> --text <str> [--json]")
     write_line("  bloodstream key <peer> --chord <Meta+S> [--json]")
     write_line("  bloodstream wait <peer> [--stable-for 250] [--timeout 5000] [--json]")
+    write_line("  bloodstream bench <peer> [--frames 15] [--max-width 1280] [--fps 30] [--json]")
+    write_line("  bloodstream windows|a11y <peer> [--json]")
+    write_line("  bloodstream clipboard get|set <peer> [--text <str>] [--json]")
+    write_line("  bloodstream files ls|get|put <peer> [--path <rel>] [--output f] [--input f] [--json]")
+    write_line("  bloodstream exec <peer> -- <program> [args...] [--cwd dir] [--timeout 15000] [--json]")
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, tailscale.Live, platform.Live } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tailscale.Live, platform.Live } {
         let args = std.os.args()
         let json_mode = has_flag(args, "--json")
         if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
@@ -144,11 +150,19 @@ pub fn main() -> u8 {
             return EXIT_OK
         }
         if cmd == "doctor" { return cmd_doctor(json_mode) }
+        if cmd == "service" { return cmd_service(args, json_mode) }
         if cmd == "devices" { return cmd_devices(json_mode) }
         if cmd == "peers" { return cmd_peers(args, json_mode) }
         if cmd == "displays" { return cmd_displays(args, json_mode) }
         if cmd == "screenshot" { return cmd_screenshot(args, json_mode) }
+        if cmd == "control" { return cmd_control(args, json_mode) }
         if cmd == "wait" { return cmd_wait(args, json_mode) }
+        if cmd == "bench" { return cmd_bench(args, json_mode) }
+        if cmd == "windows" { return cmd_windows(args, json_mode) }
+        if cmd == "a11y" { return cmd_a11y(args, json_mode) }
+        if cmd == "clipboard" { return cmd_clipboard(args, json_mode) }
+        if cmd == "files" { return cmd_files(args, json_mode) }
+        if cmd == "exec" { return cmd_exec(args, json_mode) }
         if cmd == "click" || cmd == "move" || cmd == "scroll" { return cmd_pointer(cmd, args, json_mode) }
         if cmd == "type" { return cmd_type(args, json_mode) }
         if cmd == "key" { return cmd_key(args, json_mode) }

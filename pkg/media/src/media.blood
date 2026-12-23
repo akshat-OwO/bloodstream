@@ -50,6 +50,20 @@ pub fn FrameBuffer.crop(
     FrameBuffer { w, h, rgba: move out }
 }
 
+/// Fast direct RGBA8 framebuffer resize (avoids encode/decode round-trip in the streaming hot path).
+pub fn resize_fb(fb: FrameBuffer, max_width: u32) -> FrameBuffer fails { Error } {
+    fb.validate()?
+    if max_width == 0 || fb.w <= max_width {
+        return FrameBuffer { w: fb.w, h: fb.h, rgba: fb.rgba.clone() }
+    }
+    let new_h = std.num.max(1u32, ((fb.h.to_u64() * max_width.to_u64()) / fb.w.to_u64()).to_u32())
+    let img = image.Image { w: fb.w, h: fb.h, pixels: fb.rgba.clone() }
+    let resized = image.resize(img, max_width, new_h) catch {
+        _ => fail Error.CodecFailed,
+    }
+    FrameBuffer { w: resized.w, h: resized.h, rgba: move resized.pixels }
+}
+
 pub fn bgra_to_rgba(bgra: [u8], w: u32, h: u32) -> FrameBuffer fails { Error } {
     let expected = w.to_u64() * h.to_u64() * 4
     if bgra.len() != expected {

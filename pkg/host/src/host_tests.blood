@@ -53,6 +53,19 @@ layer MockPlatform: platform.HostPlatform {
 
     fn key(_chord: platform.KeyChord, _phase: platform.KeyPhase) fails { platform.Error } {}
     fn text(_s: str) fails { platform.Error } {}
+    fn release_keys(_keycodes: Vec<u32>) {}
+    fn cursor() -> protocol.CursorUpdateMsg {
+        protocol.CursorUpdateMsg { surface_id: 0, x: 10, y: 12, visible: true, shape: protocol.CursorShape.Arrow }
+    }
+    fn hw_codecs() -> protocol.HardwareCodecCaps { protocol.HardwareCodecCaps {} }
+    fn windows() -> Vec<protocol.WindowInfo> fails { platform.Error } {
+        [protocol.WindowInfo { id: 1, title: "Editor", app_name: "code", x: 0, y: 0, w: 800, h: 600, focused: true, minimized: false }]
+    }
+    fn a11y() -> protocol.A11yTreeReplyMsg fails { platform.Error } {
+        protocol.A11yTreeReplyMsg { app_name: "code", nodes: [] }
+    }
+    fn clip_read() -> str fails { platform.Error } { "mock-clipboard" }
+    fn clip_write(_s: str) fails { platform.Error } {}
 }
 
 layer MockTailscale: tailscale.LocalApi {
@@ -92,7 +105,7 @@ test "end-to-end host <-> client TCP handshake, screenshot, lease, and click" {
                     host_name: "test-host",
                     allow_loopback_test: true,
                 }
-                let rt = HostRuntime.new(move cfg, move policy)
+                let rt = Runtime.new(move cfg, move policy)
                 let acc = try std.sys.Net.accept(listener)
                 match move acc {
                     .Ok(conn_fd) => handle_connection(mut rt, move conn_fd, 2000),
@@ -129,6 +142,32 @@ test "end-to-end host <-> client TCP handshake, screenshot, lease, and click" {
 
             let rel = c.release_lease(lease.lease_id)?
             assert rel.ok
+
+            // Phase 3 capability denial when peer was only paired with CAP_MVP_ALL
+            assert (try c.windows()).is_err()
+            assert (try c.clipboard_read()).is_err()
+
+            // Phase 2 persistent stream receives CursorUpdate + FullFrame keyframe
+            c.start_stream(protocol.StreamConfigMsg {
+                surface_id: 0,
+                target_fps: 30,
+                max_width: 64,
+                quality: 80,
+                prefer_tiles: true,
+                prefer_hw_codec: false,
+                cursor_updates: true,
+            })?
+            let got_frame = false
+            for _i in 0u64..4u64 {
+                let pkt = c.recv_stream_packet()?
+                match move pkt {
+                    client.StreamPacket.FullFrame { .. } => { got_frame = true; break () },
+                    client.StreamPacket.TileBatch { .. } => { got_frame = true; break () },
+                    _ => (),
+                }
+            }
+            assert got_frame
+            c.stop_stream()?
 
             c.close()
             std.tasks.Task.join_ok(move srv)

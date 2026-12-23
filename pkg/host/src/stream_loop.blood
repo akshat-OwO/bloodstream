@@ -1,0 +1,169 @@
+namespace host
+
+/// Runs a persistent low-latency streaming loop until `StreamStop` or client disconnect:
+/// - Tracks previous scaled framebuffer for 64x64 dirty-rect QOI tile diffs
+/// - Uses `media.AdaptiveStreamState` to balance JPEG 4:4:4/4:2:0 keyframes vs QOI tiles
+/// - Pushes separate `CursorUpdate` frames whenever cursor moves
+/// - Checks display geometry changes and emits `SurfaceChanged` with incremented `geometry_rev`
+fn handle_stream_start(
+    mut rt: Runtime,
+    fd: std.os.Fd,
+    sid: u64,
+    granted: protocol.CapMask,
+    frame: protocol.DecodedFrame,
+) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, platform.HostPlatform } {
+    if !granted.has(protocol.CAP_SCREEN_VIEW) {
+        send_reject(fd, protocol.ErrorCode.CapabilityDenied, "screen.view not granted")
+        return
+    }
+    let cfg = client.decode_json<protocol.StreamConfigMsg>(frame) catch {
+        _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad StreamStart config"); return },
+    }
+    let adaptive = media.AdaptiveStreamState.new(cfg.target_fps, cfg.quality, cfg.max_width, cfg.prefer_tiles)
+    let prev_fb: Option<media.FrameBuffer> = .None
+    let prev_frame_id: u64 = 0
+    let last_cursor: Option<protocol.CursorUpdateMsg> = .None
+    let force_key = true
+
+    // Bounded frame loop (max 36000 frames per session stream or until peer closes/stops)
+    let frame_delay_ms: u64 = 1000 / std.num.max(1u64, adaptive.target_fps.to_u64())
+    for _tick in 0u64..36000u64 {
+        // Non-blocking check for client control commands (StreamStop, KeyframeRequest, SessionClose)
+        let avail = std.sys.Net.readable(fd) catch { std.sys.IoError { .. } => 0 }
+        if avail >= protocol.HEADER_LEN {
+            let ctrl = client.recv_frame_raw(fd, protocol.ChannelKind.Control) catch { _ => break () }
+            if ctrl.header.msg_type == protocol.MsgType.StreamStop || ctrl.header.msg_type == protocol.MsgType.SessionClose {
+                break ()
+            }
+            if ctrl.header.msg_type == protocol.MsgType.KeyframeRequest {
+                force_key = true
+            }
+        }
+
+        // Optional separate cursor update on Control channel
+        if cfg.cursor_updates {
+            let cur = platform.HostPlatform.cursor()
+            let send_cur = match last_cursor {
+                .Some(prev) => prev.x != cur.x || prev.y != cur.y || prev.visible != cur.visible,
+                .None => true,
+            }
+            if send_cur {
+                last_cursor = .Some(cur)
+                let _ = client.send_json(fd, protocol.ChannelKind.Control, protocol.MsgType.CursorUpdate, cur) catch {
+                    _ => break (),
+                }
+            }
+        }
+
+        let t0 = std.sys.Clock.now()
+        let surfs = platform.HostPlatform.surfaces(rt.arbiter.geometry_rev) catch { _ => break () }
+        if surfs.is_empty() { break () }
+        let s = select_surface(surfs, cfg.surface_id)
+
+        let raw_fb = platform.HostPlatform.capture(s.surface_id) catch { _ => break () }
+        let scaled_fb = downscale_if_needed(move raw_fb, cfg.max_width)
+
+        let total_tiles = (((scaled_fb.w + media.TILE_SIZE - 1) / media.TILE_SIZE).to_u64())
+            * (((scaled_fb.h + media.TILE_SIZE - 1) / media.TILE_SIZE).to_u64())
+        let dirty_opt: Option<Vec<media.DirtyRect>> = match prev_fb {
+            .Some(p) if p.w == scaled_fb.w && p.h == scaled_fb.h => {
+                let d = media.diff_dirty_tiles(p, scaled_fb) catch { _ => [] }
+                .Some(move d)
+            },
+            _ => .None,
+        }
+        let dirty_count: u64 = match dirty_opt {
+            .Some(d) => d.len(),
+            .None => total_tiles,
+        }
+        let elapsed_ms: u32 = ((std.sys.Clock.now() - t0) / 1000000).to_u32()
+        let dec = adaptive.observe_and_decide(elapsed_ms, total_tiles, dirty_count, force_key || dirty_opt.is_none())
+        force_key = false
+
+        match dec {
+            media.FrameDecision.SkipUnchanged => {},
+            media.FrameDecision.DirtyTiles => {
+                let .Some(dirty_list) = dirty_opt else { continue }
+                let batch = media.encode_tile_batch(scaled_fb, dirty_list) catch { _ => continue }
+                let fid = rt.next_frame_id
+                rt.next_frame_id += 1
+                let meta = build_frame_meta(sid, s, fid, rt.arbiter.geometry_rev, scaled_fb.w, scaled_fb.h, t0 / 1000000)
+                let tbm = protocol.TileBatchMeta {
+                    meta: meta.clone(),
+                    base_frame_id: prev_frame_id,
+                    tiles: move batch.headers,
+                }
+                rt.last_frame_meta = .Some(move meta)
+                let _ = client.send_json(fd, protocol.ChannelKind.Control, protocol.MsgType.TileBatch, tbm) catch { _ => break () }
+                let _ = client.send_frame_raw(fd, protocol.ChannelKind.Media, protocol.MsgType.TileBatch, 0, batch.blob) catch { _ => break () }
+                prev_frame_id = fid
+                prev_fb = .Some(move scaled_fb)
+            },
+            media.FrameDecision.FullKeyframe { codec, quality } => {
+                let (ew, eh, bytes) = media.encode_frame(scaled_fb, codec, quality, 0) catch { _ => continue }
+                let fid = rt.next_frame_id
+                rt.next_frame_id += 1
+                let meta = build_frame_meta(sid, s, fid, rt.arbiter.geometry_rev, ew, eh, t0 / 1000000)
+                let pkt = protocol.FramePacketMeta {
+                    meta: meta.clone(),
+                    codec,
+                    keyframe: true,
+                    payload_bytes: bytes.len().to_u32(),
+                }
+                rt.last_frame_meta = .Some(move meta)
+                let _ = client.send_json(fd, protocol.ChannelKind.Control, protocol.MsgType.FrameChunk, pkt) catch { _ => break () }
+                let _ = client.send_frame_raw(fd, protocol.ChannelKind.Media, protocol.MsgType.FrameChunk, 0, bytes) catch { _ => break () }
+                prev_frame_id = fid
+                prev_fb = .Some(move scaled_fb)
+            },
+        }
+        let spent_ms = (std.sys.Clock.now() - t0) / 1000000
+        if spent_ms < frame_delay_ms {
+            std.sys.Clock.sleep(std.time.millis((frame_delay_ms - spent_ms).to_i64()))
+        }
+    }
+}
+
+fn select_surface(surfs: Vec<protocol.SurfaceInfo>, want_id: u32) -> protocol.SurfaceInfo {
+    for s in surfs {
+        if s.surface_id == want_id { return s.clone() }
+    }
+    surfs[0].clone()
+}
+
+fn downscale_if_needed(move fb: media.FrameBuffer, max_width: u32) -> media.FrameBuffer {
+    if max_width == 0 || fb.w <= max_width {
+        return move fb
+    }
+    media.resize_fb(fb, max_width) catch { _ => move fb }
+}
+
+fn build_frame_meta(
+    sid: u64,
+    s: protocol.SurfaceInfo,
+    fid: u64,
+    rev: u64,
+    ew: u32,
+    eh: u32,
+    ts_ms: u64,
+) -> protocol.FrameMeta {
+    protocol.FrameMeta {
+        session_id: sid,
+        surface_id: s.surface_id,
+        frame_id: fid,
+        geometry_rev: rev,
+        encoded_w: ew,
+        encoded_h: eh,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: s.pixel_w,
+        crop_h: s.pixel_h,
+        logical_x: s.logical_x,
+        logical_y: s.logical_y,
+        logical_w: s.logical_w,
+        logical_h: s.logical_h,
+        scale_milli: s.scale_milli,
+        rotation_deg: s.rotation_deg,
+        captured_at_ms: ts_ms,
+    }
+}

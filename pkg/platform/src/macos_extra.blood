@@ -1,0 +1,191 @@
+namespace platform
+
+extern service MacExtraSys {
+    fn get_active_displays(max: u32, @ptr mut displays: [u32], @ptr mut count: [u32]) -> i32 = "CGGetActiveDisplayList";
+    fn create_null_event(src: u64) -> u64 = "CGEventCreate";
+    fn event_location(ev: u64) -> CGPoint = "CGEventGetLocation";
+}
+
+pub fn mac_list_all_surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> needs { MacSys, MacExtraSys } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.UnsupportedOs }
+    let ids: [u32; 16] = [0u32; 16]
+    let cnt: [u32; 1] = [0u32; 1]
+    let err = MacExtraSys.get_active_displays(16, mut ids, mut cnt)
+    let n = if err == 0 && cnt[0] > 0 { cnt[0].to_u64() } else { 0u64 }
+    if n == 0 {
+        return mac_list_surfaces(geometry_rev)?
+    }
+    let main_id = MacSys.main_display_id()
+    let out = Vec.with_capacity<protocol.SurfaceInfo>(n)
+    for i in 0..n {
+        let id = ids[i]
+        let bounds = MacSys.display_bounds(id)
+        let lw = std.num.max(1u32, bounds.size.width.to_u64().to_u32())
+        let lh = std.num.max(1u32, bounds.size.height.to_u64().to_u32())
+        let pw = lw
+        let ph = lh
+        let mode = MacSys.copy_display_mode(id)
+        if mode != 0 {
+            let mw = MacSys.mode_pixel_width(mode)
+            let mh = MacSys.mode_pixel_height(mode)
+            MacSys.mode_release(mode)
+            if mw > 0 && mh > 0 {
+                pw = mw.to_u32()
+                ph = mh.to_u32()
+            }
+        }
+        let scale_milli: u32 = ((pw.to_u64() * 1000) / lw.to_u64()).to_u32()
+        let name = if id == main_id { "main" } else { "display-$id" }
+        out.push(protocol.SurfaceInfo {
+            surface_id: id,
+            name,
+            kind: protocol.SurfaceKind.Display,
+            primary: id == main_id,
+            logical_x: bounds.origin.x.to_i64().to_i32(),
+            logical_y: bounds.origin.y.to_i64().to_i32(),
+            logical_w: lw,
+            logical_h: lh,
+            pixel_w: pw,
+            pixel_h: ph,
+            scale_milli: std.num.max(1000u32, scale_milli),
+            rotation_deg: 0,
+            geometry_rev,
+        })
+    }
+    out
+}
+
+pub fn mac_release_keys(keycodes: Vec<u32>) needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return }
+    if !MacSys.is_ax_trusted() { return }
+    for kc in keycodes {
+        let ev = MacSys.create_key_event(0, kc.to_u16(), false)
+        if ev != 0 {
+            MacSys.set_event_flags(ev, 0)
+            MacSys.post_event(0, ev)
+            MacSys.cf_release(ev)
+        }
+    }
+}
+
+pub fn mac_cursor_pos() -> protocol.CursorUpdateMsg needs { MacSys, MacExtraSys } {
+    if !(std.os.target() is .MacOs) {
+        return protocol.CursorUpdateMsg {
+            surface_id: 0, x: 0, y: 0, visible: false, shape: protocol.CursorShape.Hidden,
+        }
+    }
+    let ev = MacExtraSys.create_null_event(0)
+    if ev == 0 {
+        return protocol.CursorUpdateMsg {
+            surface_id: 0, x: 0, y: 0, visible: true, shape: protocol.CursorShape.Arrow,
+        }
+    }
+    let pt = MacExtraSys.event_location(ev)
+    MacSys.cf_release(ev)
+    protocol.CursorUpdateMsg {
+        surface_id: MacSys.main_display_id(),
+        x: pt.x.to_i64().to_i32(),
+        y: pt.y.to_i64().to_i32(),
+        visible: true,
+        shape: protocol.CursorShape.Arrow,
+    }
+}
+
+pub fn mac_hw_codecs() -> protocol.HardwareCodecCaps needs { std.sys.Fs } {
+    let has_vt = std.sys.Fs.exists("/System/Library/Frameworks/VideoToolbox.framework") catch {
+        std.sys.IoError { .. } => false,
+    }
+    protocol.HardwareCodecCaps {
+        videotoolbox: has_vt,
+        vaapi: false,
+        h264: has_vt,
+        hevc: has_vt,
+    }
+}
+
+pub fn mac_list_windows() -> Vec<protocol.WindowInfo> needs { std.sys.Process } fails { Error } {
+    let script = "tell application \"System Events\" to get {name, title, position, size} of every window of (first application process whose frontmost is true)"
+    let cmd = std.sys.command("/usr/bin/osascript")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, script)
+    std.sys.timeout(mut cmd, 3000000000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "osascript window list failed" },
+        std.sys.Nonzero { .. } => return [],
+    }
+    let text = std.text.from_utf8_slice(out.stdout) catch { std.Malformed { .. } => "" }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return [] }
+    [protocol.WindowInfo {
+        id: 1,
+        title: trimmed,
+        app_name: "frontmost",
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        focused: true,
+        minimized: false,
+    }]
+}
+
+pub fn mac_read_a11y() -> protocol.A11yTreeReplyMsg needs { std.sys.Process } fails { Error } {
+    let script = "tell application \"System Events\" to tell (first application process whose frontmost is true) to get {name, role of UI elements of front window}"
+    let cmd = std.sys.command("/usr/bin/osascript")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, script)
+    std.sys.timeout(mut cmd, 3000000000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.PermissionDenied { detail: "accessibility tree query failed" },
+        std.sys.Nonzero { .. } => return protocol.A11yTreeReplyMsg { app_name: "frontmost", nodes: [] },
+    }
+    let text = std.text.from_utf8_slice(out.stdout) catch { std.Malformed { .. } => "" }
+    let parts = text.trim().split(",")
+    let app = if parts.is_empty() { "frontmost" } else { parts[0].trim().clone() }
+    let nodes = Vec.new<protocol.A11yNode>()
+    for i in 1..parts.len() {
+        let role = parts[i].trim()
+        if !role.is_empty() {
+            nodes.push(protocol.A11yNode {
+                id: "ax-$i",
+                role: role.clone(),
+                title: "",
+                value: "",
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                focused: i == 1,
+                enabled: true,
+            })
+        }
+    }
+    protocol.A11yTreeReplyMsg { app_name: app, nodes: move nodes }
+}
+
+pub fn mac_clipboard_read() -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("/usr/bin/pbpaste")
+    std.sys.timeout(mut cmd, 2000000000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "pbpaste failed" },
+        std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "pbpaste non-zero" },
+    }
+    std.text.from_utf8_slice(out.stdout) catch {
+        std.Malformed { .. } => fail Error.CaptureFailed { detail: "clipboard is not valid UTF-8" },
+    }
+}
+
+pub fn mac_clipboard_write(text: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let tmp = "/tmp/bloodstream_clip.txt"
+    std.sys.write_text(tmp, text) catch {
+        std.sys.IoError { .. } => fail Error.InputFailed { detail: "failed staging clipboard file" },
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "/usr/bin/pbcopy < /tmp/bloodstream_clip.txt && rm -f /tmp/bloodstream_clip.txt")
+    std.sys.timeout(mut cmd, 2000000000)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.InputFailed { detail: "pbcopy failed" },
+        std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "pbcopy non-zero" },
+    }
+}

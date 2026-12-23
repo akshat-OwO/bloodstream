@@ -203,24 +203,47 @@ pub fn linux_inject_pointer(
 ) needs { std.sys.Env, std.sys.Process, LinuxX11Sys } fails { Error } {
     if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
     if is_wayland() {
-        // Hyprland 0.57+ uses Lua eval (`hl.dsp.cursor.move({ x = ..., y = ... })`); fallback to legacy dispatch.
+        // Move cursor via Hyprland 0.57+ Lua eval (fallback to legacy dispatch)
         let lua_cmd = std.sys.command("hyprctl")
         std.sys.arg(mut lua_cmd, "eval")
         std.sys.arg(mut lua_cmd, "hl.dispatch(hl.dsp.cursor.move({ x = $lx, y = $ly }))")
         let ok_lua: Option<std.sys.Output> = try std.sys.Process.run(lua_cmd)
-        if ok_lua.is_some() {
+        if ok_lua.is_none() {
+            let legacy = std.sys.command("hyprctl")
+            std.sys.arg(mut legacy, "dispatch")
+            std.sys.arg(mut legacy, "movecursor")
+            std.sys.arg(mut legacy, "$lx")
+            std.sys.arg(mut legacy, "$ly")
+            let _ = std.sys.Process.run(legacy) catch {
+                std.sys.IoError { .. } => fail Error.InputFailed { detail: "hyprctl cursor move failed" },
+                std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "hyprctl cursor move non-zero" },
+            }
+        }
+        if kind == protocol.PointerKind.Move {
             return
         }
-        let legacy = std.sys.command("hyprctl")
-        std.sys.arg(mut legacy, "dispatch")
-        std.sys.arg(mut legacy, "movecursor")
-        std.sys.arg(mut legacy, "$lx")
-        std.sys.arg(mut legacy, "$ly")
-        let _ = std.sys.Process.run(legacy) catch {
-            std.sys.IoError { .. } => fail Error.InputFailed { detail: "hyprctl cursor move failed" },
-            std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "hyprctl cursor move non-zero" },
+        // Wayland button click/down/up/scroll via ydotool when present, else XWayland XTest fallback
+        let ydo_code = match button {
+            protocol.PointerButton.Right => "0xC1",
+            protocol.PointerButton.Middle => "0xC2",
+            _ => "0xC0",
         }
-        return
+        let ydo = std.sys.command("ydotool")
+        if kind == protocol.PointerKind.Scroll {
+            std.sys.arg(mut ydo, "mousemove")
+            std.sys.arg(mut ydo, "-w")
+            std.sys.arg(mut ydo, "--")
+            std.sys.arg(mut ydo, "0")
+            std.sys.arg(mut ydo, "$scroll_dy")
+        } else {
+            std.sys.arg(mut ydo, "click")
+            std.sys.arg(mut ydo, ydo_code)
+        }
+        let ydo_ok: Option<std.sys.Output> = try std.sys.Process.run(ydo)
+        if ydo_ok.is_some() {
+            return
+        }
+        // Fallback to XWayland XTest if ydotool is not installed
     }
     let dpy = LinuxX11Sys.open_display(.None)
     if dpy == 0 { fail Error.Suspended { detail: "XOpenDisplay failed" } }

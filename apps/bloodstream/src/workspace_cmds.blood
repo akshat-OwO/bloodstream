@@ -1,0 +1,373 @@
+namespace bloodstream
+
+@derive(Eq, Show, std.Json)
+struct BenchEnvelope {
+    ok: bool,
+    peer: str,
+    frames_received: u64,
+    keyframes: u64,
+    tile_batches: u64,
+    cursor_updates: u64,
+    total_bytes: u64,
+    elapsed_ms: u64,
+    fps_milli: u64,
+    kbps: u64,
+}
+
+@derive(Eq, Show, std.Json)
+struct ServiceStatusEnvelope {
+    ok: bool,
+    unit_path: str,
+    installed: bool,
+}
+
+pub fn cmd_service(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream service install|status [--bin <path>]", false)
+    }
+    let sub = args[1]
+    if sub == "status" {
+        let p = host.user_service_path()
+        let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        let env = ServiceStatusEnvelope { ok: true, unit_path: p.clone(), installed: exists }
+        if json_mode {
+            write_line(std.json.encode(env))
+        } else {
+            write_line("service unit: $p (installed=$exists)")
+        }
+        return EXIT_OK
+    }
+    if sub == "install" {
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let default_bin = std.path.join(home, ".local/bin/bloodstreamd")
+        let bin = flag_value(args, "--bin") ?? default_bin
+        let res = host.install_user_service(bin) catch {
+            _ => return emit_error(json_mode, EXIT_TRANSPORT, "SERVICE_INSTALL", "failed installing user service unit", false),
+        }
+        if json_mode {
+            write_line(std.json.encode(res))
+        } else {
+            write_line("Installed user service (${res.os}) at ${res.unit_path}")
+            write_line("Enable with: ${res.hint}")
+        }
+        return EXIT_OK
+    }
+    emit_error(json_mode, EXIT_USAGE, "USAGE", "unknown service subcommand: $sub", false)
+}
+
+pub fn cmd_control(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 3 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream control acquire|renew|release <peer> [--ttl 30000] [--lease <id>]", false)
+    }
+    let sub = args[1]
+    let peer = args[2]
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let ttl = flag_u64(args, "--ttl", security.DEFAULT_LEASE_TTL_MS)
+    let lease_id = flag_u64(args, "--lease", 0)
+    let ip = resolve_peer_target(peer) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '$peer'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_INPUT_CONTROL)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    if sub == "acquire" {
+        let g = conn.acquire_lease(ttl) catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        conn.close()
+        write_line(if json_mode { std.json.encode(g) } else { "acquired lease=${g.lease_id} expires=${g.expires_at_ms}" })
+        return EXIT_OK
+    }
+    if sub == "renew" {
+        let g = conn.renew_lease(lease_id, ttl) catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        conn.close()
+        write_line(if json_mode { std.json.encode(g) } else { "renewed lease=${g.lease_id} expires=${g.expires_at_ms}" })
+        return EXIT_OK
+    }
+    if sub == "release" {
+        let r = conn.release_lease(lease_id) catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        conn.close()
+        write_line(if json_mode { std.json.encode(r) } else { "released lease=$lease_id" })
+        return EXIT_OK
+    }
+    conn.close()
+    emit_error(json_mode, EXIT_USAGE, "USAGE", "unknown control subcommand: $sub", false)
+}
+
+pub fn cmd_windows(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream windows <peer>", false)
+    }
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_WINDOWS_INSPECT)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let rep = conn.windows() catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    conn.close()
+    if json_mode {
+        write_line(std.json.encode(rep))
+    } else {
+        for w in rep.windows {
+            write_line("  [${w.id}] ${w.app_name}: ${w.title} (${w.w}x${w.h} @ ${w.x},${w.y})")
+        }
+    }
+    EXIT_OK
+}
+
+pub fn cmd_a11y(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream a11y <peer>", false)
+    }
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_A11Y_READ)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let rep = conn.a11y() catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    conn.close()
+    if json_mode {
+        write_line(std.json.encode(rep))
+    } else {
+        write_line("App: ${rep.app_name} (${rep.nodes.len()} nodes)")
+        for n in rep.nodes {
+            write_line("  ${n.id} [${n.role}] ${n.title}")
+        }
+    }
+    EXIT_OK
+}
+
+pub fn cmd_clipboard(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 3 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream clipboard get|set <peer> [--text <str>]", false)
+    }
+    let sub = args[1]
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let ip = resolve_peer_target(args[2]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[2]}'", false),
+    }
+    if sub == "get" {
+        let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_CLIPBOARD_READ)) catch {
+            e => return map_wire_error(json_mode, e),
+        }
+        let rep = conn.clipboard_read() catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        conn.close()
+        write_line(if json_mode { std.json.encode(rep) } else { rep.text })
+        return EXIT_OK
+    }
+    if sub == "set" {
+        let .Some(txt) = flag_value(args, "--text") else {
+            return emit_error(json_mode, EXIT_USAGE, "USAGE", "missing --text argument", false)
+        }
+        let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_CLIPBOARD_WRITE)) catch {
+            e => return map_wire_error(json_mode, e),
+        }
+        let rep = conn.clipboard_write(txt) catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        conn.close()
+        write_line(if json_mode { std.json.encode(rep) } else { "clipboard updated" })
+        return EXIT_OK
+    }
+    emit_error(json_mode, EXIT_USAGE, "USAGE", "unknown clipboard subcommand: $sub", false)
+}
+
+pub fn cmd_files(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 3 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream files ls|get|put <peer> [--path rel] [--output f] [--input f]", false)
+    }
+    let sub = args[1]
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let rel = flag_value(args, "--path") ?? ""
+    let ip = resolve_peer_target(args[2]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[2]}'", false),
+    }
+    let cap = if sub == "put" { protocol.CAP_FILES_WRITE } else { protocol.CAP_FILES_READ }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(cap)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    if sub == "ls" {
+        let rep = conn.files_list(rel) catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        conn.close()
+        if json_mode { write_line(std.json.encode(rep)) } else {
+            for e in rep.entries {
+                let kind = if e.is_dir { "dir " } else { "file" }
+                write_line("  $kind  ${e.name}")
+            }
+        }
+        return EXIT_OK
+    }
+    if sub == "get" {
+        let rep = conn.files_read(rel) catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        conn.close()
+        if flag_value(args, "--output") is .Some(outp) {
+            let raw = std.enc.base64_decode_vec(rep.content_b64, std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => return emit_error(json_mode, EXIT_TRANSPORT, "CODEC", "bad base64 from host", false),
+            }
+            std.sys.Fs.write(outp, raw) catch {
+                std.sys.IoError { .. } => return emit_error(json_mode, EXIT_TRANSPORT, "IO_WRITE", "cannot write $outp", false),
+            }
+        }
+        write_line(if json_mode { std.json.encode(rep) } else { "fetched $rel" })
+        return EXIT_OK
+    }
+    if sub == "put" {
+        let .Some(inp) = flag_value(args, "--input") else {
+            conn.close()
+            return emit_error(json_mode, EXIT_USAGE, "USAGE", "missing --input <local-file>", false)
+        }
+        let raw = std.sys.Fs.read(inp) catch {
+            std.sys.IoError { .. } => { conn.close(); return emit_error(json_mode, EXIT_TRANSPORT, "IO_READ", "cannot read $inp", false) },
+        }
+        let b64 = std.enc.base64_str(raw, std.enc.Base64.Standard)
+        let rep = conn.files_write(rel, b64) catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        conn.close()
+        write_line(if json_mode { std.json.encode(rep) } else { "wrote ${rep.bytes_written} bytes to $rel" })
+        return EXIT_OK
+    }
+    conn.close()
+    emit_error(json_mode, EXIT_USAGE, "USAGE", "unknown files subcommand: $sub", false)
+}
+
+pub fn cmd_exec(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 3 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream exec <peer> -- <program> [args...]", false)
+    }
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let cwd = flag_value(args, "--cwd") ?? ""
+    let timeout_ms = flag_u64(args, "--timeout", 15000)
+    let dash_idx: u64 = 0
+    for i in 2..args.len() {
+        if args[i] == "--" { dash_idx = i; break () }
+    }
+    if dash_idx == 0 || dash_idx + 1 >= args.len() {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "specify command after -- (e.g. bloodstream exec peer -- uname -a)", false)
+    }
+    let prog = args[dash_idx + 1].clone()
+    let cmd_args = Vec.new<str>()
+    for i in (dash_idx + 2)..args.len() {
+        cmd_args.push(args[i].clone())
+    }
+    let ip = resolve_peer_target(args[1]) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '${args[1]}'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Cli, protocol.CapMask.from_bits(protocol.CAP_PROCESS_EXEC)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let rep = conn.exec_cmd(protocol.ExecReqMsg { program: prog, args: move cmd_args, cwd, timeout_ms }) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+    conn.close()
+    if json_mode {
+        write_line(std.json.encode(rep))
+    } else {
+        if !rep.stdout.is_empty() { write_line(rep.stdout) }
+        if !rep.stderr.is_empty() { std.sys.Stdio.eprintln(rep.stderr) }
+    }
+    if rep.exit_code == 0 { EXIT_OK } else { 1 }
+}
+
+pub fn cmd_bench(args: Vec<str>, json_mode: bool) -> u8 needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, tailscale.LocalApi } {
+    if args.len() < 2 {
+        return emit_error(json_mode, EXIT_USAGE, "USAGE", "usage: bloodstream bench <peer> [--frames 20] [--max-width 1280] [--fps 30]", false)
+    }
+    let peer = args[1]
+    let port = flag_u64(args, "--port", protocol.DEFAULT_PORT.to_u64()).to_u16()
+    let target_frames = flag_u64(args, "--frames", 15)
+    let max_w = flag_u64(args, "--max-width", 1280).to_u32()
+    let fps = flag_u64(args, "--fps", 30).to_u16()
+    let ip = resolve_peer_target(peer) catch {
+        _ => return emit_error(json_mode, EXIT_TRANSPORT, "PEER_NOT_FOUND", "cannot resolve peer '$peer'", false),
+    }
+    let conn = client.connect_ip(ip, port, protocol.ClientKind.Ui, protocol.CapMask.from_bits(protocol.CAP_SCREEN_VIEW)) catch {
+        e => return map_wire_error(json_mode, e),
+    }
+    let t0 = std.sys.Clock.now()
+    conn.start_stream(protocol.StreamConfigMsg {
+        surface_id: 0,
+        target_fps: fps,
+        max_width: max_w,
+        quality: 78,
+        prefer_tiles: true,
+        prefer_hw_codec: false,
+        cursor_updates: true,
+    }) catch {
+        e => { conn.close(); return map_wire_error(json_mode, e) },
+    }
+
+    let frames: u64 = 0
+    let keyframes: u64 = 0
+    let tiles: u64 = 0
+    let cursors: u64 = 0
+    let bytes: u64 = 0
+    let canvas: Option<media.FrameBuffer> = .None
+    while frames < target_frames {
+        let pkt = conn.recv_stream_packet() catch {
+            e => { conn.close(); return map_wire_error(json_mode, e) },
+        }
+        match move pkt {
+            client.StreamPacket.Cursor { .. } => cursors += 1,
+            client.StreamPacket.SurfaceChanged { .. } => (),
+            client.StreamPacket.FullFrame { bytes: data, .. } => {
+                bytes += data.len()
+                let fb = media.decode_frame(data) catch { _ => continue }
+                canvas = .Some(move fb)
+                keyframes += 1
+                frames += 1
+            },
+            client.StreamPacket.TileBatch { batch, blob } => {
+                bytes += blob.len()
+                let prev = std.mem.replace(mut canvas, .None)
+                if prev is .Some(cv) {
+                    let _ = media.apply_tile_batch(mut cv, batch.tiles, blob.view_of()) catch { _ => () }
+                    canvas = .Some(move cv)
+                }
+                tiles += 1
+                frames += 1
+            },
+        }
+    }
+    let _ = conn.stop_stream() catch { _ => () }
+    conn.close()
+    let elapsed_ms = std.num.max(1u64, (std.sys.Clock.now() - t0) / 1000000)
+    let fps_milli = (frames * 1000000) / elapsed_ms
+    let kbps = (bytes * 8) / elapsed_ms
+    let env = BenchEnvelope {
+        ok: true,
+        peer: peer.clone(),
+        frames_received: frames,
+        keyframes,
+        tile_batches: tiles,
+        cursor_updates: cursors,
+        total_bytes: bytes,
+        elapsed_ms,
+        fps_milli,
+        kbps,
+    }
+    if json_mode {
+        write_line(std.json.encode(env))
+    } else {
+        write_line("bench($peer): $frames frames in ${elapsed_ms}ms (${fps_milli / 1000}.${(fps_milli % 1000) / 100} fps, ${kbps} kbps, key=$keyframes, tiles=$tiles, cursors=$cursors)")
+    }
+    EXIT_OK
+}

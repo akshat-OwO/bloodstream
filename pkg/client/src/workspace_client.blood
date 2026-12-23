@@ -1,0 +1,101 @@
+namespace client
+
+pub enum StreamPacket {
+    FullFrame { meta: protocol.FrameMeta, codec: protocol.CodecKind, bytes: Vec<u8> },
+    TileBatch { batch: protocol.TileBatchMeta, blob: Vec<u8> },
+    Cursor { cursor: protocol.CursorUpdateMsg },
+    SurfaceChanged { surfaces: Vec<protocol.SurfaceInfo> },
+}
+
+pub fn Connection.start_stream(
+    c: Connection,
+    cfg: protocol.StreamConfigMsg,
+) needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.StreamStart, cfg)?
+}
+
+pub fn Connection.stop_stream(c: Connection) needs { std.sys.Net } fails { WireError } {
+    send_frame_raw(c.fd, protocol.ChannelKind.Control, protocol.MsgType.StreamStop, 0, [])?
+}
+
+pub fn Connection.request_keyframe(c: Connection) needs { std.sys.Net } fails { WireError } {
+    send_frame_raw(c.fd, protocol.ChannelKind.Control, protocol.MsgType.KeyframeRequest, 0, [])?
+}
+
+/// Receives the next packet from an active persistent stream (full keyframe, dirty QOI tile batch, or cursor).
+pub fn Connection.recv_stream_packet(c: Connection) -> StreamPacket needs { std.sys.Net } fails { WireError } {
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    match f.header.msg_type {
+        protocol.MsgType.Reject => {
+            let rej = decode_json<protocol.RejectMsg>(f)?
+            fail WireError.Rejected { code: rej.code, message: rej.message }
+        },
+        protocol.MsgType.CursorUpdate => {
+            let cur = decode_json<protocol.CursorUpdateMsg>(f)?
+            StreamPacket.Cursor { cursor: cur }
+        },
+        protocol.MsgType.SurfaceChanged => {
+            let surfs = decode_json<Vec<protocol.SurfaceInfo>>(f)?
+            StreamPacket.SurfaceChanged { surfaces: move surfs }
+        },
+        protocol.MsgType.FrameChunk => {
+            let pkt = decode_json<protocol.FramePacketMeta>(f)?
+            let data = recv_frame_raw(c.fd, protocol.ChannelKind.Media)?
+            StreamPacket.FullFrame { meta: pkt.meta, codec: pkt.codec, bytes: move data.payload }
+        },
+        protocol.MsgType.TileBatch => {
+            let batch = decode_json<protocol.TileBatchMeta>(f)?
+            let data = recv_frame_raw(c.fd, protocol.ChannelKind.Media)?
+            StreamPacket.TileBatch { batch, blob: move data.payload }
+        },
+        _ => fail WireError.Codec { detail: "unexpected message in stream" },
+    }
+}
+
+pub fn Connection.windows(c: Connection) -> protocol.WindowListReplyMsg needs { std.sys.Net } fails { WireError } {
+    send_frame_raw(c.fd, protocol.ChannelKind.Control, protocol.MsgType.WindowListRequest, 0, [])?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.WindowListReplyMsg>(f, protocol.MsgType.WindowListReply)?
+}
+
+pub fn Connection.a11y(c: Connection) -> protocol.A11yTreeReplyMsg needs { std.sys.Net } fails { WireError } {
+    send_frame_raw(c.fd, protocol.ChannelKind.Control, protocol.MsgType.A11yTreeRequest, 0, [])?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.A11yTreeReplyMsg>(f, protocol.MsgType.A11yTreeReply)?
+}
+
+pub fn Connection.clipboard_read(c: Connection) -> protocol.ClipboardReplyMsg needs { std.sys.Net } fails { WireError } {
+    send_frame_raw(c.fd, protocol.ChannelKind.Control, protocol.MsgType.ClipboardReadRequest, 0, [])?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.ClipboardReplyMsg>(f, protocol.MsgType.ClipboardReply)?
+}
+
+pub fn Connection.clipboard_write(c: Connection, text: str) -> protocol.ActionResultMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.ClipboardWriteRequest, protocol.ClipboardWriteMsg { text: text.clone() })?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.ActionResultMsg>(f, protocol.MsgType.ActionResult)?
+}
+
+pub fn Connection.files_list(c: Connection, rel_path: str) -> protocol.FileReplyMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.FileListRequest, protocol.FileListReqMsg { rel_path: rel_path.clone() })?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.FileReplyMsg>(f, protocol.MsgType.FileReply)?
+}
+
+pub fn Connection.files_read(c: Connection, rel_path: str) -> protocol.FileReplyMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.FileReadRequest, protocol.FileReadReqMsg { rel_path: rel_path.clone() })?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.FileReplyMsg>(f, protocol.MsgType.FileReply)?
+}
+
+pub fn Connection.files_write(c: Connection, rel_path: str, content_b64: str) -> protocol.FileReplyMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.FileWriteRequest, protocol.FileWriteReqMsg { rel_path: rel_path.clone(), content_b64: content_b64.clone() })?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.FileReplyMsg>(f, protocol.MsgType.FileReply)?
+}
+
+pub fn Connection.exec_cmd(c: Connection, req: protocol.ExecReqMsg) -> protocol.ExecReplyMsg needs { std.sys.Net } fails { WireError } {
+    send_json(c.fd, protocol.ChannelKind.Control, protocol.MsgType.ExecRequest, req)?
+    let f = recv_frame_raw(c.fd, protocol.ChannelKind.Control)?
+    expect_or_reject<protocol.ExecReplyMsg>(f, protocol.MsgType.ExecReply)?
+}

@@ -41,10 +41,10 @@ impl ui.App<Msg> for UiState {
                 v.text("brand", "BLOODSTREAM", title_st)
                 let peer_lbl = if s.peer_name.is_empty() { "no peer" } else { "${s.peer_name} (${s.peer_ip})" }
                 v.text("peer", peer_lbl, if s.connected { active_st } else { muted_st })
-                let stream_lbl = if s.streaming { "Pause Stream" } else { "Resume Stream" }
+                let stream_lbl = if s.streaming { "Pause" } else { "Stream" }
                 v.button_styled("toggle_stream", stream_lbl, btn_st, Msg.ToggleStream)
-                v.button_styled("refresh", "Snapshot", btn_st, Msg.RefreshFrame)
-                let lease_lbl = if s.has_lease { "Release Lease" } else { "Acquire Control" }
+                v.button_styled("next_disp", "Next Display", btn_st, Msg.NextDisplay)
+                let lease_lbl = if s.has_lease { "Release Control" } else { "Acquire Control" }
                 v.button_styled("lease", lease_lbl, btn_st, Msg.ToggleLease)
                 v.button_styled("kill", "Kill Switch", danger_st, Msg.KillSession)
             }
@@ -62,8 +62,9 @@ impl ui.App<Msg> for UiState {
 
             // Live GPU remote display viewport
             v.col("viewport", ui.Box { h: .Hug, gap: 6.0, style: frame_st }) { mut v =>
+                v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SendReturn)
                 v.image("remote_screen", ui.Size { w: VIEW_W, h: VIEW_H }, s.live_image)
-                let metrics = "frame=${s.frame_count}  res=${s.frame_w}x${s.frame_h}  lease=${s.has_lease}  |  ${s.status_line}"
+                let metrics = "frames=${s.frame_count} (key=${s.keyframes} qoi=${s.tile_batches})  res=${s.frame_w}x${s.frame_h}  cursor=(${s.cursor_x},${s.cursor_y})  lease=${s.has_lease}  |  ${s.status_line}"
                 v.text("metrics", metrics, muted_st)
             }
         }
@@ -80,6 +81,12 @@ impl ui.App<Msg> for UiState {
             },
             Msg.ToggleLease => {
                 s.want_lease_toggle = true
+            },
+            Msg.NextDisplay => {
+                s.want_next_display = true
+            },
+            Msg.SendReturn => {
+                s.want_send_return = true
             },
             Msg.KillSession => {
                 s.want_disconnect = true

@@ -1,6 +1,6 @@
 namespace host
 
-pub struct HostRuntime {
+pub struct Runtime {
     pub config: ServerConfig,
     pub policy: security.PolicyStore,
     pub arbiter: security.SessionArbiter,
@@ -8,8 +8,8 @@ pub struct HostRuntime {
     pub last_frame_meta: Option<protocol.FrameMeta>,
 }
 
-pub fn HostRuntime.new(move config: ServerConfig, move policy: security.PolicyStore) -> HostRuntime {
-    HostRuntime {
+pub fn Runtime.new(move config: ServerConfig, move policy: security.PolicyStore) -> Runtime {
+    Runtime {
         config,
         policy,
         arbiter: security.SessionArbiter.new(),
@@ -39,10 +39,10 @@ fn peer_ipv4_string(fd: std.os.Fd) -> str needs { std.os.Libc } fails { Error } 
 }
 
 pub fn handle_connection(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
     move fd: std.os.Fd,
     now_ms: u64,
-) needs { std.sys.Net, std.os.Libc, tailscale.LocalApi, platform.HostPlatform } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.os.Libc, std.tasks.Tasks, tailscale.LocalApi, platform.HostPlatform } {
     defer std.sys.Net.close_quiet(move fd)
 
     // 1. Fail-closed Tailscale WhoIs identity resolution from kernel socket peer
@@ -105,9 +105,13 @@ pub fn handle_connection(
     let surfaces = platform.HostPlatform.surfaces(rt.arbiter.geometry_rev) catch {
         _ => [],
     }
+    let peer_node_id = identity.node_id.clone()
     let sid = rt.arbiter.register_session(identity.node_id, granted, hello.client_kind)
     defer {
-        let _released = rt.arbiter.disconnect_session(sid)
+        let released = rt.arbiter.disconnect_session(sid)
+        if !released.is_empty() {
+            platform.HostPlatform.release_keys(released)
+        }
     }
 
     let host_os = if std.os.target() == std.os.Os.MacOs { "macos" } else { "linux" }
@@ -126,19 +130,25 @@ pub fn handle_connection(
     }
 
     // 3. Authenticated session request loop
-    session_loop(mut rt, fd, sid, granted, now_ms)
+    session_loop(mut rt, peer_node_id, fd, sid, granted, now_ms)
 }
 
 fn session_loop(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
+    node_id: str,
     fd: std.os.Fd,
     sid: u64,
     granted: protocol.CapMask,
     now_ms: u64,
-) needs { std.sys.Net, platform.HostPlatform } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks, platform.HostPlatform } {
     loop {
         let frame = client.recv_frame_raw(fd, protocol.ChannelKind.Control) catch {
             _ => break (),
+        }
+        let live_ms = now_ms + (std.sys.Clock.now() / 1000000)
+        let expired_keys = rt.arbiter.expire_lease_if_needed(live_ms)
+        if !expired_keys.is_empty() {
+            platform.HostPlatform.release_keys(expired_keys)
         }
         match frame.header.msg_type {
             protocol.MsgType.SessionClose => break (),
@@ -147,14 +157,23 @@ fn session_loop(
                     _ => break (),
                 }
             },
-            protocol.MsgType.LeaseAcquire => handle_lease_acquire(mut rt, fd, sid, frame, now_ms),
-            protocol.MsgType.LeaseRenew => handle_lease_renew(mut rt, fd, sid, frame, now_ms),
+            protocol.MsgType.LeaseAcquire => handle_lease_acquire(mut rt, fd, sid, frame, live_ms),
+            protocol.MsgType.LeaseRenew => handle_lease_renew(mut rt, fd, sid, frame, live_ms),
             protocol.MsgType.LeaseRelease => handle_lease_release(mut rt, fd, sid, frame),
-            protocol.MsgType.SnapshotRequest => handle_snapshot(mut rt, fd, sid, granted, frame, now_ms),
-            protocol.MsgType.PointerAction => handle_pointer(mut rt, fd, sid, frame, now_ms),
-            protocol.MsgType.KeyAction => handle_key(mut rt, fd, sid, frame, now_ms),
-            protocol.MsgType.TypeAction => handle_type(mut rt, fd, sid, frame, now_ms),
+            protocol.MsgType.SnapshotRequest => handle_snapshot(mut rt, fd, sid, granted, frame, live_ms),
+            protocol.MsgType.StreamStart => handle_stream_start(mut rt, fd, sid, granted, frame),
+            protocol.MsgType.PointerAction => handle_pointer(mut rt, fd, sid, frame, live_ms),
+            protocol.MsgType.KeyAction => handle_key(mut rt, fd, sid, frame, live_ms),
+            protocol.MsgType.TypeAction => handle_type(mut rt, fd, sid, frame, live_ms),
             protocol.MsgType.WaitStableRequest => handle_wait_stable(fd, granted, frame),
+            protocol.MsgType.WindowListRequest => handle_windows(fd, granted),
+            protocol.MsgType.A11yTreeRequest => handle_a11y(fd, granted),
+            protocol.MsgType.ClipboardReadRequest => handle_clipboard_read(fd, granted),
+            protocol.MsgType.ClipboardWriteRequest => handle_clipboard_write(fd, granted, frame),
+            protocol.MsgType.FileListRequest => handle_file_list(rt, node_id, fd, granted, frame),
+            protocol.MsgType.FileReadRequest => handle_file_read(rt, node_id, fd, granted, frame),
+            protocol.MsgType.FileWriteRequest => handle_file_write(rt, node_id, fd, granted, frame),
+            protocol.MsgType.ExecRequest => handle_exec(fd, granted, frame),
             _ => send_reject(fd, protocol.ErrorCode.MalformedFrame, "unsupported message type"),
         }
     }
@@ -172,7 +191,7 @@ fn map_lease_err(e: security.LeaseError) -> (protocol.ErrorCode, str) {
 }
 
 fn handle_lease_acquire(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
     fd: std.os.Fd,
     sid: u64,
     frame: protocol.DecodedFrame,
@@ -197,7 +216,7 @@ fn handle_lease_acquire(
 }
 
 fn handle_lease_renew(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
     fd: std.os.Fd,
     sid: u64,
     frame: protocol.DecodedFrame,
@@ -222,20 +241,23 @@ fn handle_lease_renew(
 }
 
 fn handle_lease_release(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
     fd: std.os.Fd,
     sid: u64,
     frame: protocol.DecodedFrame,
-) needs { std.sys.Net } {
+) needs { std.sys.Net, platform.HostPlatform } {
     let req = client.decode_json<protocol.LeaseReleaseMsg>(frame) catch {
         _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad LeaseRelease"); return },
     }
-    let _released = rt.arbiter.release_lease(sid, req.lease_id) catch {
+    let released = rt.arbiter.release_lease(sid, req.lease_id) catch {
         e => {
             let (code, msg) = map_lease_err(e)
             send_reject(fd, code, msg)
             return
         },
+    }
+    if !released.is_empty() {
+        platform.HostPlatform.release_keys(released)
     }
     let _ = client.send_json(
         fd,

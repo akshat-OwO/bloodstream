@@ -1,7 +1,7 @@
 namespace host
 
 fn handle_snapshot(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
     fd: std.os.Fd,
     sid: u64,
     granted: protocol.CapMask,
@@ -22,8 +22,8 @@ fn handle_snapshot(
         send_reject(fd, protocol.ErrorCode.HostSuspended, "no display available")
         return
     }
-    let s = surfs[0]
-    let fb = platform.HostPlatform.capture(req.surface_id) catch {
+    let s = select_surface(surfs, req.surface_id)
+    let fb = platform.HostPlatform.capture(s.surface_id) catch {
         platform.Error.PermissionDenied { detail } => {
             send_reject(fd, protocol.ErrorCode.PermissionMissing, detail)
             return
@@ -92,7 +92,7 @@ fn handle_snapshot(
 }
 
 fn handle_pointer(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
     fd: std.os.Fd,
     sid: u64,
     frame: protocol.DecodedFrame,
@@ -144,7 +144,7 @@ fn handle_pointer(
 }
 
 fn handle_key(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
     fd: std.os.Fd,
     sid: u64,
     frame: protocol.DecodedFrame,
@@ -193,7 +193,7 @@ fn handle_key(
 }
 
 fn handle_type(
-    mut rt: HostRuntime,
+    mut rt: Runtime,
     fd: std.os.Fd,
     sid: u64,
     frame: protocol.DecodedFrame,
@@ -230,7 +230,7 @@ fn handle_wait_stable(
     fd: std.os.Fd,
     granted: protocol.CapMask,
     frame: protocol.DecodedFrame,
-) needs { std.sys.Net, platform.HostPlatform } {
+) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks, platform.HostPlatform } {
     if !granted.has(protocol.CAP_SCREEN_VIEW) {
         send_reject(fd, protocol.ErrorCode.CapabilityDenied, "screen.view not granted")
         return
@@ -238,16 +238,37 @@ fn handle_wait_stable(
     let req = client.decode_json<protocol.WaitStableMsg>(frame) catch {
         _ => { send_reject(fd, protocol.ErrorCode.MalformedFrame, "bad WaitStableRequest"); return },
     }
-    let f1 = platform.HostPlatform.capture(req.surface_id) catch {
+    let stable_ns = std.num.clamp(req.stable_for_ms, 50, 10000) * 1000000
+    let timeout_ns = std.num.clamp(req.timeout_ms, 100, 30000) * 1000000
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ns
+
+    let first = platform.HostPlatform.capture(req.surface_id) catch {
         _ => { send_reject(fd, protocol.ErrorCode.Internal, "wait capture failed"); return },
     }
-    let h1 = media.frame_hash_fnv1a(f1.rgba)
-    let f2 = platform.HostPlatform.capture(req.surface_id) catch {
-        _ => { send_reject(fd, protocol.ErrorCode.Internal, "wait capture 2 failed"); return },
+    let last_hash = media.frame_hash_fnv1a(first.rgba)
+    let stable_since = std.sys.Clock.now()
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            send_reject(fd, protocol.ErrorCode.Timeout, "display did not stabilize before timeout")
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let snap = platform.HostPlatform.capture(req.surface_id) catch {
+            _ => { send_reject(fd, protocol.ErrorCode.Internal, "wait poll capture failed"); return },
+        }
+        let h = media.frame_hash_fnv1a(snap.rgba)
+        let after = std.sys.Clock.now()
+        if h != last_hash {
+            last_hash = h
+            stable_since = after
+        } else if after - stable_since >= stable_ns {
+            send_action_ok(fd, 0, protocol.ActionOutcome.Observed, "display stabilized for ${req.stable_for_ms}ms")
+            return
+        }
     }
-    let h2 = media.frame_hash_fnv1a(f2.rgba)
-    let outcome = if h1 == h2 { protocol.ActionOutcome.Observed } else { protocol.ActionOutcome.Accepted }
-    send_action_ok(fd, 0, outcome, "frame stability sampled")
 }
 
 fn send_action_ok(

@@ -1,0 +1,83 @@
+namespace platform
+
+/// Generic Wayland portal capability probe (xdg-desktop-portal ScreenCast + PipeWire + RemoteDesktop/EIS).
+/// Used on GNOME/Mutter, KDE/KWin, and non-Hyprland Wayland compositors without pulling libpipewire/libei
+/// into the default lean Linux binary.
+@derive(Eq, Show, std.Json)
+pub struct WaylandPortalProbe {
+    pub wayland_active: bool,
+    pub pipewire_socket: bool,
+    pub dbus_session: bool,
+    pub portal_screencast: bool,
+    pub portal_remotedesktop: bool,
+    pub eis_lib_present: bool,
+}
+
+pub fn probe_wayland_portal() -> WaylandPortalProbe needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let wayland_active = std.sys.Env.var("WAYLAND_DISPLAY").is_some()
+    let run_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let pipewire_socket = if run_dir.is_empty() {
+        false
+    } else {
+        std.sys.Fs.exists("$run_dir/pipewire-0") catch { std.sys.IoError { .. } => false }
+    }
+    let dbus_session = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS").is_some()
+        || (!run_dir.is_empty() && (std.sys.Fs.exists("$run_dir/bus") catch { std.sys.IoError { .. } => false }))
+    let eis_lib_present = (std.sys.Fs.exists("/usr/lib/libei.so.1") catch { std.sys.IoError { .. } => false })
+        || (std.sys.Fs.exists("/usr/lib/x86_64-linux-gnu/libei.so.1") catch { std.sys.IoError { .. } => false })
+
+    let portal_screencast = false
+    let portal_remotedesktop = false
+    if wayland_active && dbus_session {
+        let cmd = std.sys.command("gdbus")
+        std.sys.arg(mut cmd, "introspect")
+        std.sys.arg(mut cmd, "--session")
+        std.sys.arg(mut cmd, "--dest")
+        std.sys.arg(mut cmd, "org.freedesktop.portal.Desktop")
+        std.sys.arg(mut cmd, "--object-path")
+        std.sys.arg(mut cmd, "/org/freedesktop/portal/desktop")
+        std.sys.timeout(mut cmd, 1500000000)
+        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if out_opt is .Some(out) {
+            let txt = std.text.from_utf8_slice(out.stdout) catch { std.Malformed { .. } => "" }
+            portal_screencast = txt.contains("org.freedesktop.portal.ScreenCast")
+            portal_remotedesktop = txt.contains("org.freedesktop.portal.RemoteDesktop")
+        }
+    }
+
+    WaylandPortalProbe {
+        wayland_active,
+        pipewire_socket,
+        dbus_session,
+        portal_screencast,
+        portal_remotedesktop,
+        eis_lib_present,
+    }
+}
+
+/// Captures a single frame through GNOME/KDE/generic Wayland portal screenshot helper when `grim` is unavailable.
+pub fn portal_fallback_capture() -> media.FrameBuffer needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let tmp = "/tmp/bloodstream_portal_cap.png"
+    let cmd = std.sys.command("gdbus")
+    std.sys.arg(mut cmd, "call")
+    std.sys.arg(mut cmd, "--session")
+    std.sys.arg(mut cmd, "--dest")
+    std.sys.arg(mut cmd, "org.freedesktop.portal.Desktop")
+    std.sys.arg(mut cmd, "--object-path")
+    std.sys.arg(mut cmd, "/org/freedesktop/portal/desktop")
+    std.sys.arg(mut cmd, "--method")
+    std.sys.arg(mut cmd, "org.freedesktop.portal.Screenshot.Screenshot")
+    std.sys.arg(mut cmd, "")
+    std.sys.arg(mut cmd, "{'interactive': <false>}")
+    std.sys.timeout(mut cmd, 4000000000)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "xdg-desktop-portal Screenshot call failed" },
+        std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "xdg-desktop-portal Screenshot non-zero" },
+    }
+    let png = std.sys.Fs.read(tmp) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "portal screenshot did not produce output file" },
+    }
+    media.decode_frame(png) catch {
+        _ => fail Error.CaptureFailed { detail: "failed decoding portal screenshot PNG" },
+    }
+}

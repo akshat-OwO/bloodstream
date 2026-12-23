@@ -15,7 +15,7 @@ test "key chord parsing handles modifiers and special keys" {
 }
 
 test "phase 0 gate G0.3/G0.4: live macOS probe and Retina surface geometry" {
-    provide { std.sys.Host, MacSys, LinuxX11Sys } {
+    provide { std.sys.Host, MacSys, MacExtraSys, LinuxX11Sys } {
         let rep = probe_host()
         assert rep.os_name == "macos" || rep.os_name == "linux"
         if rep.os_name == "macos" {

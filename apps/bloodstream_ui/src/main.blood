@@ -116,6 +116,13 @@ fn run_headless_gate() -> u8 needs { ui.WindowHost } {
     0u8
 }
 
+fn close_opt(move opt: Option<StreamSession>) needs { std.sys.Net } {
+    match move opt {
+        .Some(s) => s.close(),
+        .None => (),
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, tailscale.Live } {
         let args = std.os.args()
@@ -167,23 +174,91 @@ pub fn main() -> u8 {
         let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
         let text = ui.OutlineText { advance: 8.5 }
 
+        let session: Option<StreamSession> = .None
         let open = true
-        let tick: u64 = 0
         while open {
+            if app.want_disconnect {
+                app.want_disconnect = false
+                close_opt(std.mem.replace(mut session, .None))
+            }
             if app.selected_peer_idx is .Some(idx) {
                 if idx < app.peers.len() {
+                    close_opt(std.mem.replace(mut session, .None))
                     app.peer_name = app.peers[idx].host_name.clone()
                     app.peer_ip = app.peers[idx].tailnet_ip.clone()
+                    app.connected = false
+                    app.has_lease = false
+                    app.streaming = true
+                    app.want_refresh = true
                 }
                 app.selected_peer_idx = .None
             }
-            if app.want_refresh || (app.streaming && tick % 20 == 0 && !app.peer_ip.is_empty()) {
+            if session.is_none() && app.streaming && !app.peer_ip.is_empty() && app.want_refresh {
                 app.want_refresh = false
-                pull_one_frame(mut app, mut sh, slot, has_ext)
+                let res = try StreamSession.connect(app.peer_ip, app.port)
+                match move res {
+                    .Ok(sess) => {
+                        let started = try sess.start(30, 960, 78)
+                        if started.is_ok() {
+                            app.connected = true
+                            app.status_line = "Connected to ${app.peer_name} (persistent adaptive stream)"
+                            close_opt(std.mem.replace(mut session, .Some(move sess)))
+                        } else {
+                            sess.close()
+                            app.status_line = "StreamStart rejected by ${app.peer_name}"
+                        }
+                    },
+                    .Err(_) => {
+                        app.connected = false
+                        app.status_line = "Could not connect to ${app.peer_ip}:${app.port}"
+                    },
+                }
+            }
+            let cur_sess = std.mem.replace(mut session, .None)
+            match move cur_sess {
+                .Some(sess) => {
+                    if app.want_lease_toggle {
+                        app.want_lease_toggle = false
+                        if app.has_lease {
+                            sess.release_control()
+                            app.has_lease = false
+                            app.status_line = "Control lease released"
+                        } else {
+                            let got = sess.acquire_control()
+                            app.has_lease = got
+                            app.status_line = if got { "Exclusive control lease acquired" } else { "Lease denied or held by another peer" }
+                        }
+                    }
+                    if app.want_next_display {
+                        app.want_next_display = false
+                        sess.stop()
+                        sess.surface_idx += 1
+                        let _ = sess.start(30, 960, 78) catch { _ => () }
+                    }
+                    if app.want_send_return {
+                        app.want_send_return = false
+                        let _ = sess.send_key_chord("Return")
+                    }
+                    if !app.streaming && sess.streaming {
+                        sess.stop()
+                    } else if app.streaming && !sess.streaming {
+                        let _ = sess.start(30, 960, 78) catch { _ => () }
+                    }
+                    let alive = sess.poll_stream_step(mut app, mut sh, slot, has_ext)
+                    if alive {
+                        close_opt(std.mem.replace(mut session, .Some(move sess)))
+                    } else {
+                        sess.close()
+                        app.connected = false
+                        app.has_lease = false
+                        app.status_line = "Stream disconnected — select peer to reconnect"
+                    }
+                },
+                .None => (),
             }
             open = {
                 let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
-                sh.poll_inputs(16u64, mut into, mut w, mut app, text)
+                sh.poll_inputs(8u64, mut into, mut w, mut app, text)
             }
             if open {
                 let kind = w.step(app, mut sh, text)
@@ -191,8 +266,8 @@ pub fn main() -> u8 {
                     let _ = sh.present(mut w, kind, w.wants_frame())
                 }
             }
-            tick += 1
         }
+        close_opt(move session)
         0u8
     }
 }

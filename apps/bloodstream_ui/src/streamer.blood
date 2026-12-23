@@ -1,0 +1,177 @@
+namespace bloodstream_ui
+
+/// Persistent interactive streaming session: maintains a single open TCP connection,
+/// composites incoming JPEG keyframes and 64x64 QOI dirty tiles into a persistent RGBA8 canvas,
+/// tracks live cursor updates, and manages exclusive input control leases.
+pub struct StreamSession {
+    pub conn: client.Connection,
+    pub canvas: Option<media.FrameBuffer>,
+    pub streaming: bool,
+    pub lease_id: u64,
+    pub surface_idx: u64,
+    pub last_frame_id: u64,
+    pub last_geom_rev: u64,
+    pub next_req_id: u64,
+}
+
+pub fn StreamSession.connect(
+    ip: str,
+    port: u16,
+) -> StreamSession needs { std.sys.Net } fails { client.WireError } {
+    let conn = client.connect_ip(
+        ip,
+        port,
+        protocol.ClientKind.Ui,
+        protocol.CapMask.from_bits(protocol.CAP_MVP_ALL),
+    )?
+    StreamSession {
+        conn: move conn,
+        canvas: .None,
+        streaming: false,
+        lease_id: 0,
+        surface_idx: 0,
+        last_frame_id: 0,
+        last_geom_rev: 1,
+        next_req_id: 1,
+    }
+}
+
+pub fn StreamSession.active_surface_id(s: StreamSession) -> u32 {
+    if s.conn.welcome.surfaces.is_empty() { return 0 }
+    let idx = s.surface_idx % s.conn.welcome.surfaces.len()
+    s.conn.welcome.surfaces[idx].surface_id
+}
+
+pub fn StreamSession.start(mut s: StreamSession, fps: u16, max_w: u32, quality: u8) needs { std.sys.Net } fails { client.WireError } {
+    if s.streaming { return }
+    let sid = s.active_surface_id()
+    s.conn.start_stream(protocol.StreamConfigMsg {
+        surface_id: sid,
+        target_fps: fps,
+        max_width: max_w,
+        quality,
+        prefer_tiles: true,
+        prefer_hw_codec: true,
+        cursor_updates: true,
+    })?
+    s.streaming = true
+}
+
+pub fn StreamSession.stop(mut s: StreamSession) needs { std.sys.Net } {
+    if s.streaming {
+        let _ = s.conn.stop_stream() catch { _ => () }
+        s.streaming = false
+    }
+}
+
+pub fn StreamSession.acquire_control(mut s: StreamSession) -> bool needs { std.sys.Net } {
+    if s.lease_id != 0 { return true }
+    let was_streaming = s.streaming
+    if was_streaming { s.stop() }
+    let res = try s.conn.acquire_lease(security.DEFAULT_LEASE_TTL_MS)
+    let ok = match res {
+        .Ok(g) => { s.lease_id = g.lease_id; true },
+        .Err(_) => false,
+    }
+    if was_streaming {
+        let _ = s.start(30, 960, 78) catch { _ => () }
+    }
+    ok
+}
+
+pub fn StreamSession.release_control(mut s: StreamSession) needs { std.sys.Net } {
+    if s.lease_id == 0 { return }
+    let was_streaming = s.streaming
+    if was_streaming { s.stop() }
+    let _ = try s.conn.release_lease(s.lease_id)
+    s.lease_id = 0
+    if was_streaming {
+        let _ = s.start(30, 960, 78) catch { _ => () }
+    }
+}
+
+pub fn StreamSession.send_key_chord(mut s: StreamSession, chord: str) -> bool needs { std.sys.Net } {
+    if s.lease_id == 0 { return false }
+    let was_streaming = s.streaming
+    if was_streaming { s.stop() }
+    let rid = s.next_req_id
+    s.next_req_id += 1
+    let ok = (try s.conn.key(protocol.KeyActionMsg {
+        request_id: rid,
+        lease_id: s.lease_id,
+        chord: chord.clone(),
+        down: true,
+        up: true,
+    })).is_ok()
+    if was_streaming {
+        let _ = s.start(30, 960, 78) catch { _ => () }
+    }
+    ok
+}
+
+pub fn StreamSession.poll_stream_step(
+    mut s: StreamSession,
+    mut ui_state: UiState,
+    mut sh: ui.Window,
+    slot: ui.ExternalSlot,
+    has_ext: bool,
+) -> bool needs { std.sys.Net, ui.WindowHost } {
+    if !s.streaming { return true }
+    let avail = std.sys.Net.readable(s.conn.fd) catch { std.sys.IoError { .. } => return false }
+    if avail < protocol.HEADER_LEN { return true }
+
+    let pkt = s.conn.recv_stream_packet() catch { _ => return false }
+    match move pkt {
+        client.StreamPacket.Cursor { cursor } => {
+            ui_state.cursor_x = cursor.x
+            ui_state.cursor_y = cursor.y
+        },
+        client.StreamPacket.SurfaceChanged { surfaces } => {
+            s.conn.welcome.surfaces = move surfaces
+        },
+        client.StreamPacket.FullFrame { meta, bytes, .. } => {
+            s.last_frame_id = meta.frame_id
+            s.last_geom_rev = meta.geometry_rev
+            let fb = media.decode_frame(bytes) catch { _ => return true }
+            if has_ext {
+                let bgra = rgba_to_bgra(fb.rgba)
+                let _ = sh.upload_external(slot, bgra.view_of(), fb.w.to_u64(), fb.h.to_u64(), ui.PixelOrder.Bgra8)
+            }
+            ui_state.frame_count += 1
+            ui_state.keyframes += 1
+            ui_state.frame_w = fb.w
+            ui_state.frame_h = fb.h
+            ui_state.status_line = "Streaming #${meta.frame_id} (${fb.w}x${fb.h}, key=${ui_state.keyframes}, tiles=${ui_state.tile_batches})"
+            s.canvas = .Some(move fb)
+        },
+        client.StreamPacket.TileBatch { batch, blob } => {
+            s.last_frame_id = batch.meta.frame_id
+            s.last_geom_rev = batch.meta.geometry_rev
+            let prev = std.mem.replace(mut s.canvas, .None)
+            if prev is .Some(cv) {
+                let _ = media.apply_tile_batch(mut cv, batch.tiles, blob.view_of()) catch { _ => () }
+                if has_ext {
+                    let bgra = rgba_to_bgra(cv.rgba)
+                    let _ = sh.upload_external(slot, bgra.view_of(), cv.w.to_u64(), cv.h.to_u64(), ui.PixelOrder.Bgra8)
+                }
+                ui_state.frame_count += 1
+                ui_state.tile_batches += 1
+                ui_state.frame_w = cv.w
+                ui_state.frame_h = cv.h
+                ui_state.status_line = "Streaming #${batch.meta.frame_id} (${cv.w}x${cv.h}, key=${ui_state.keyframes}, tiles=${ui_state.tile_batches})"
+                s.canvas = .Some(move cv)
+            }
+        },
+    }
+    true
+}
+
+pub fn StreamSession.close(move s: StreamSession) needs { std.sys.Net } {
+    if s.lease_id != 0 {
+        let _ = try s.conn.release_lease(s.lease_id)
+    }
+    if s.streaming {
+        let _ = s.conn.stop_stream() catch { _ => () }
+    }
+    s.conn.close()
+}

@@ -122,25 +122,25 @@ pub fn mac_capture_surface(_surface_id: u32) -> media.FrameBuffer needs { std.sy
     if !MacSys.preflight_screen_capture() {
         fail Error.PermissionDenied { detail: "macOS Screen Recording permission not granted" }
     }
-    let tmp_path = "/tmp/bloodstream_mac_cap.png"
+    let tmp_path = "/tmp/bloodstream_mac_cap.bmp"
     let cmd = std.sys.command("/usr/sbin/screencapture")
     std.sys.arg(mut cmd, "-x")
     std.sys.arg(mut cmd, "-t")
-    std.sys.arg(mut cmd, "png")
+    std.sys.arg(mut cmd, "bmp")
     std.sys.arg(mut cmd, tmp_path)
     std.sys.timeout(mut cmd, 5000000000) // 5s bounded capture timeout
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "failed to invoke screencapture" },
         std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "screencapture exited non-zero" },
     }
-    let png = std.sys.Fs.read(tmp_path) catch {
-        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "failed to read captured PNG" },
+    let bmp = std.sys.Fs.read(tmp_path) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "failed to read captured BMP" },
     }
-    media.decode_frame(png) catch {
-        media.Error.InvalidDimensions => fail Error.CaptureFailed { detail: "captured PNG dimensions invalid" },
-        media.Error.InvalidCrop => fail Error.CaptureFailed { detail: "captured PNG crop invalid" },
-        media.Error.CodecFailed => fail Error.CaptureFailed { detail: "failed to decode captured PNG" },
-        media.Error.TooLarge => fail Error.CaptureFailed { detail: "captured PNG too large" },
+    media.decode_frame(bmp) catch {
+        media.Error.InvalidDimensions => fail Error.CaptureFailed { detail: "captured BMP dimensions invalid" },
+        media.Error.InvalidCrop => fail Error.CaptureFailed { detail: "captured BMP crop invalid" },
+        media.Error.CodecFailed => fail Error.CaptureFailed { detail: "failed to decode captured BMP" },
+        media.Error.TooLarge => fail Error.CaptureFailed { detail: "captured BMP too large" },
     }
 }
 
