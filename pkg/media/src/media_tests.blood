@@ -46,11 +46,19 @@ test "JPEG 4:4:4 adaptive scaling and dirty tile diffing" {
     assert frame_hash_fnv1a(fb1.rgba) != frame_hash_fnv1a(fb2.rgba)
 }
 
-test "BGRA to RGBA conversion and crop" {
+test "BGRA to RGBA conversion, PPM P6 decode, and crop" {
     let bgra: Vec<u8> = [10u8, 20u8, 30u8, 0u8, 40u8, 50u8, 60u8, 0u8]
     let fb = bgra_to_rgba(bgra, 2, 1)?
     assert fb.rgba[0] == 30u8 && fb.rgba[1] == 20u8 && fb.rgba[2] == 10u8 && fb.rgba[3] == 255u8
     let cropped = fb.crop(1, 0, 1, 1)?
     assert cropped.w == 1 && cropped.h == 1
     assert cropped.rgba[0] == 60u8
+
+    let ppm = std.bytes.Bytes.new()
+    ppm.push_str("P6\n2 1\n255\n")
+    ppm.push_bytes([220u8, 31u8, 58u8, 9u8, 9u8, 9u8])
+    let pfb = decode_ppm_p6(ppm.view_of())?
+    assert pfb.w == 2 && pfb.h == 1
+    assert pfb.rgba[0] == 220u8 && pfb.rgba[1] == 31u8 && pfb.rgba[2] == 58u8 && pfb.rgba[3] == 255u8
+    assert pfb.rgba[4] == 9u8 && pfb.rgba[7] == 255u8
 }

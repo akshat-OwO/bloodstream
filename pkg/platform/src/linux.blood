@@ -148,34 +148,47 @@ fn hypr_list_surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> needs { st
     res
 }
 
-pub fn linux_capture_surface(_surface_id: u32) -> media.FrameBuffer needs { std.sys.Env, std.sys.Process } fails { Error } {
+pub fn linux_capture_surface(_surface_id: u32) -> media.FrameBuffer needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
-    let cmd = if is_wayland() {
-        let c = std.sys.command("grim")
-        std.sys.arg(mut c, "-t")
-        std.sys.arg(mut c, "png")
-        std.sys.arg(mut c, "-")
-        c
-    } else {
-        let c = std.sys.command("import")
-        std.sys.arg(mut c, "-window")
-        std.sys.arg(mut c, "root")
-        std.sys.arg(mut c, "png:-")
-        c
+    if is_wayland() {
+        let tmp_path = "/tmp/bloodstream_linux_cap.ppm"
+        let cmd = std.sys.command("grim")
+        std.sys.arg(mut cmd, "-t")
+        std.sys.arg(mut cmd, "ppm")
+        std.sys.arg(mut cmd, tmp_path)
+        std.sys.timeout(mut cmd, 4000000000)
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail Error.Suspended { detail: "grim timed out (display may be asleep/DPMS off)" },
+            std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "grim exited non-zero" },
+        }
+        let raw = std.sys.Fs.read(tmp_path) catch {
+            std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "failed to read captured PPM file" },
+        }
+        return media.decode_ppm_p6(raw) catch {
+            media.Error.InvalidDimensions => fail Error.CaptureFailed { detail: "invalid PPM dimensions" },
+            media.Error.InvalidCrop => fail Error.CaptureFailed { detail: "invalid PPM crop" },
+            media.Error.CodecFailed => fail Error.CaptureFailed { detail: "failed to decode PPM frame" },
+            media.Error.TooLarge => fail Error.CaptureFailed { detail: "PPM exceeded limit" },
+        }
     }
+    let tmp_png = "/tmp/bloodstream_x11_cap.png"
+    let cmd = std.sys.command("import")
+    std.sys.arg(mut cmd, "-window")
+    std.sys.arg(mut cmd, "root")
+    std.sys.arg(mut cmd, tmp_png)
     std.sys.timeout(mut cmd, 4000000000)
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail Error.Suspended { detail: "capture timed out (display may be asleep/DPMS off)" },
-        std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "linux capture tool exited non-zero" },
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.Suspended { detail: "X11 capture timed out" },
+        std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "X11 import exited non-zero" },
     }
-    if out.stdout.is_empty() {
-        fail Error.Suspended { detail: "capture returned empty frame (display may be asleep)" }
+    let png = std.sys.Fs.read(tmp_png) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "failed to read X11 PNG" },
     }
-    media.decode_frame(out.stdout) catch {
+    media.decode_frame(png) catch {
         media.Error.InvalidDimensions => fail Error.CaptureFailed { detail: "invalid PNG dimensions" },
         media.Error.InvalidCrop => fail Error.CaptureFailed { detail: "invalid PNG crop" },
-        media.Error.CodecFailed => fail Error.CaptureFailed { detail: "failed to decode linux PNG" },
-        media.Error.TooLarge => fail Error.CaptureFailed { detail: "linux PNG exceeded limit" },
+        media.Error.CodecFailed => fail Error.CaptureFailed { detail: "failed to decode X11 PNG" },
+        media.Error.TooLarge => fail Error.CaptureFailed { detail: "X11 PNG exceeded limit" },
     }
 }
 
@@ -190,14 +203,22 @@ pub fn linux_inject_pointer(
 ) needs { std.sys.Env, std.sys.Process, LinuxX11Sys } fails { Error } {
     if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
     if is_wayland() {
-        let cmd = std.sys.command("hyprctl")
-        std.sys.arg(mut cmd, "dispatch")
-        std.sys.arg(mut cmd, "movecursor")
-        std.sys.arg(mut cmd, "$lx")
-        std.sys.arg(mut cmd, "$ly")
-        let _ = std.sys.Process.run(cmd) catch {
-            std.sys.IoError { .. } => fail Error.InputFailed { detail: "hyprctl movecursor failed" },
-            std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "hyprctl movecursor non-zero" },
+        // Hyprland 0.57+ uses Lua eval (`hl.dsp.cursor.move({ x = ..., y = ... })`); fallback to legacy dispatch.
+        let lua_cmd = std.sys.command("hyprctl")
+        std.sys.arg(mut lua_cmd, "eval")
+        std.sys.arg(mut lua_cmd, "hl.dispatch(hl.dsp.cursor.move({ x = $lx, y = $ly }))")
+        let ok_lua: Option<std.sys.Output> = try std.sys.Process.run(lua_cmd)
+        if ok_lua.is_some() {
+            return
+        }
+        let legacy = std.sys.command("hyprctl")
+        std.sys.arg(mut legacy, "dispatch")
+        std.sys.arg(mut legacy, "movecursor")
+        std.sys.arg(mut legacy, "$lx")
+        std.sys.arg(mut legacy, "$ly")
+        let _ = std.sys.Process.run(legacy) catch {
+            std.sys.IoError { .. } => fail Error.InputFailed { detail: "hyprctl cursor move failed" },
+            std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "hyprctl cursor move non-zero" },
         }
         return
     }

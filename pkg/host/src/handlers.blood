@@ -32,6 +32,10 @@ fn handle_snapshot(
             send_reject(fd, protocol.ErrorCode.HostSuspended, detail)
             return
         },
+        platform.Error.CaptureFailed { detail } => {
+            send_reject(fd, protocol.ErrorCode.Internal, detail)
+            return
+        },
         _ => {
             send_reject(fd, protocol.ErrorCode.Internal, "display capture failed")
             return

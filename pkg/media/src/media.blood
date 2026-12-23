@@ -135,3 +135,66 @@ pub fn decode_frame(bytes: [u8]) -> FrameBuffer fails { Error } {
     }
     FrameBuffer { w: img.w, h: img.h, rgba: move img.pixels }
 }
+
+/// Fast, bounds-checked binary PPM (P6) decoder for zero-compression Wayland capture.
+pub fn decode_ppm_p6(bytes: [u8]) -> FrameBuffer fails { Error } {
+    if bytes.len() < 11 || bytes[0] != 'P' || bytes[1] != '6' {
+        fail Error.CodecFailed
+    }
+    let pos: u64 = 2
+    let w = next_ppm_u32(bytes, mut pos)?
+    let h = next_ppm_u32(bytes, mut pos)?
+    let maxval = next_ppm_u32(bytes, mut pos)?
+    if maxval != 255 || w == 0 || h == 0 || w > protocol.MAX_IMAGE_DIM || h > protocol.MAX_IMAGE_DIM {
+        fail Error.InvalidDimensions
+    }
+    if pos >= bytes.len() {
+        fail Error.CodecFailed
+    }
+    // Exactly one whitespace byte separates maxval from raw RGB samples
+    pos += 1
+    let pixel_count = w.to_u64() * h.to_u64()
+    let rgb_len = pixel_count * 3
+    if pos + rgb_len > bytes.len() {
+        fail Error.CodecFailed
+    }
+    let rgba = Vec.with_capacity<u8>(pixel_count * 4)
+    let i: u64 = 0
+    while i < rgb_len {
+        rgba.push(bytes[pos + i])
+        rgba.push(bytes[pos + i + 1])
+        rgba.push(bytes[pos + i + 2])
+        rgba.push(255u8)
+        i += 3
+    }
+    FrameBuffer { w, h, rgba: move rgba }
+}
+
+fn next_ppm_u32(bytes: [u8], mut pos: u64) -> u32 fails { Error } {
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            pos += 1
+        } else if b == '#' {
+            while pos < bytes.len() && bytes[pos] != '\n' { pos += 1 }
+        } else {
+            break ()
+        }
+    }
+    let start = pos
+    let acc: u64 = 0
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if b >= '0' && b <= '9' {
+            acc = acc * 10 + (b - '0').to_u64()
+            if acc > 65535 { fail Error.InvalidDimensions }
+            pos += 1
+        } else {
+            break ()
+        }
+    }
+    if pos == start {
+        fail Error.CodecFailed
+    }
+    acc.to_u32()
+}
