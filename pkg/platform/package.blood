@@ -1,0 +1,43 @@
+Package {
+    name: "platform"
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "media" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "CGPreflightScreenCaptureAccess",
+            "AXIsProcessTrusted",
+            "CGMainDisplayID",
+            "CGDisplayBounds",
+            "CGDisplayCopyDisplayMode",
+            "CGDisplayModeGetPixelWidth",
+            "CGDisplayModeGetPixelHeight",
+            "CGDisplayModeRelease",
+            "CGEventCreateMouseEvent",
+            "CGEventCreateScrollWheelEvent",
+            "CGEventCreateKeyboardEvent",
+            "CGEventSetFlags",
+            "CGEventKeyboardSetUnicodeString",
+            "CGEventPost",
+            "CFRelease",
+            "XOpenDisplay",
+            "XCloseDisplay",
+            "XDefaultScreen",
+            "XDisplayWidth",
+            "XDisplayHeight",
+            "XFlush",
+            "XStringToKeysym",
+            "XKeysymToKeycode",
+            "XTestFakeMotionEvent",
+            "XTestFakeButtonEvent",
+            "XTestFakeKeyEvent",
+        ]
+        macos: Link {
+            frameworks: ["CoreGraphics", "ApplicationServices", "CoreFoundation"]
+        }
+        linux: Link {
+            libs: ["X11", "Xtst"]
+        }
+    }
+}

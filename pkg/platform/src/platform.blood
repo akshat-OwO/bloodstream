@@ -1,0 +1,221 @@
+namespace platform
+
+@derive(Eq, Show, std.Json)
+pub struct PermissionReport {
+    pub os_name: str,
+    pub backend_name: str,
+    pub session_active: bool,
+    pub screen_capture_ok: bool,
+    pub input_control_ok: bool,
+    pub notes: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    UnsupportedOs,
+    PermissionDenied { detail: str },
+    CaptureFailed { detail: str },
+    InputFailed { detail: str },
+    SurfaceNotFound,
+    Suspended { detail: str },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum KeyPhase {
+    Press,
+    Down,
+    Up,
+}
+
+pub fn key_phase_from_flags(down: bool, up: bool) -> KeyPhase {
+    if down && up { KeyPhase.Press }
+    else if down { KeyPhase.Down }
+    else { KeyPhase.Up }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct KeyChord {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+    pub mac_keycode: u16,
+    pub x11_name_code: u8,
+}
+
+pub const KEY_RETURN: u8 = 1
+pub const KEY_TAB: u8 = 2
+pub const KEY_SPACE: u8 = 3
+pub const KEY_ESCAPE: u8 = 4
+pub const KEY_BACKSPACE: u8 = 5
+pub const KEY_LEFT: u8 = 6
+pub const KEY_RIGHT: u8 = 7
+pub const KEY_DOWN: u8 = 8
+pub const KEY_UP: u8 = 9
+
+pub fn parse_key_chord(raw: str) -> KeyChord fails { Error } {
+    let parts = raw.split("+")
+    let shift = false
+    let ctrl = false
+    let alt = false
+    let meta = false
+    let main_key = ""
+    for p in parts {
+        let tok = p.trim()
+        if tok == "Shift" || tok == "shift" { shift = true }
+        else if tok == "Ctrl" || tok == "Control" || tok == "ctrl" { ctrl = true }
+        else if tok == "Alt" || tok == "Option" || tok == "alt" { alt = true }
+        else if tok == "Meta" || tok == "Cmd" || tok == "Super" || tok == "meta" { meta = true }
+        else { main_key = tok.clone() }
+    }
+    if main_key.is_empty() {
+        fail Error.InputFailed { detail: "empty key chord" }
+    }
+    let (mac_kc, x_code) = map_key_name(main_key)?
+    KeyChord { shift, ctrl, alt, meta, mac_keycode: mac_kc, x11_name_code: x_code }
+}
+
+fn map_key_name(k: str) -> (u16, u8) fails { Error } {
+    if k == "Return" || k == "Enter" { return (36, KEY_RETURN) }
+    if k == "Tab" { return (48, KEY_TAB) }
+    if k == "Space" { return (49, KEY_SPACE) }
+    if k == "Escape" || k == "Esc" { return (53, KEY_ESCAPE) }
+    if k == "Backspace" { return (51, KEY_BACKSPACE) }
+    if k == "Left" { return (123, KEY_LEFT) }
+    if k == "Right" { return (124, KEY_RIGHT) }
+    if k == "Down" { return (125, KEY_DOWN) }
+    if k == "Up" { return (126, KEY_UP) }
+    if k.len() == 1 {
+        let b = k.byte(0)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        let mac_kc = ascii_to_mac_keycode(lower)
+        if mac_kc != 255 {
+            return (mac_kc, lower)
+        }
+    }
+    fail Error.InputFailed { detail: "unsupported key name: $k" }
+}
+
+fn ascii_to_mac_keycode(b: u8) -> u16 {
+    match b {
+        'a' => 0, 's' => 1, 'd' => 2, 'f' => 3, 'h' => 4, 'g' => 5, 'z' => 6, 'x' => 7,
+        'c' => 8, 'v' => 9, 'b' => 11, 'q' => 12, 'w' => 13, 'e' => 14, 'r' => 15,
+        'y' => 16, 't' => 17, '1' => 18, '2' => 19, '3' => 20, '4' => 21, '6' => 22,
+        '5' => 23, '=' => 24, '9' => 25, '7' => 26, '-' => 27, '8' => 28, '0' => 29,
+        ']' => 30, 'o' => 31, 'u' => 32, '[' => 33, 'i' => 34, 'p' => 35, 'l' => 37,
+        'j' => 38, '\'' => 39, 'k' => 40, ';' => 41, '\\' => 42, ',' => 43, '/' => 44,
+        'n' => 45, 'm' => 46, '.' => 47, '`' => 50,
+        _ => 255,
+    }
+}
+
+pub fn probe_host() -> PermissionReport needs { std.sys.Env, MacSys, LinuxX11Sys } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_probe()
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_probe()
+    } else {
+        PermissionReport {
+            os_name: "unsupported",
+            backend_name: "none",
+            session_active: false,
+            screen_capture_ok: false,
+            input_control_ok: false,
+            notes: ["Only macOS and Linux are supported in MVP"],
+        }
+    }
+}
+
+pub fn list_surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> needs { std.sys.Env, std.sys.Process, MacSys, LinuxX11Sys } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_list_surfaces(geometry_rev)?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_list_surfaces(geometry_rev)?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub fn capture_surface(surface_id: u32) -> media.FrameBuffer needs { std.sys.Env, std.sys.Fs, std.sys.Process, MacSys, LinuxX11Sys } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_capture_surface(surface_id)?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_capture_surface(surface_id)?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub fn inject_pointer(
+    kind: protocol.PointerKind,
+    lx: i32,
+    ly: i32,
+    button: protocol.PointerButton,
+    click_count: u8,
+    scroll_dx: i32,
+    scroll_dy: i32,
+) needs { std.sys.Env, std.sys.Process, MacSys, LinuxX11Sys } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_inject_pointer(kind, lx, ly, button, click_count, scroll_dx, scroll_dy)?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_inject_pointer(kind, lx, ly, button, click_count, scroll_dx, scroll_dy)?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub fn inject_key(chord: KeyChord, phase: KeyPhase) needs { std.sys.Env, std.sys.Process, MacSys, LinuxX11Sys } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_inject_key(chord, phase)?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_inject_key(chord, phase)?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub fn inject_text(text: str) needs { std.sys.Process, MacSys } fails { Error } {
+    if std.os.target() == std.os.Os.MacOs {
+        mac_inject_text(text)?
+    } else if std.os.target() == std.os.Os.Linux {
+        linux_inject_text(text)?
+    } else {
+        fail Error.UnsupportedOs
+    }
+}
+
+pub service HostPlatform {
+    fn probe() -> PermissionReport;
+    fn surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> fails { Error };
+    fn capture(surface_id: u32) -> media.FrameBuffer fails { Error };
+    fn pointer(
+        kind: protocol.PointerKind,
+        lx: i32,
+        ly: i32,
+        button: protocol.PointerButton,
+        click_count: u8,
+        scroll_dx: i32,
+        scroll_dy: i32,
+    ) fails { Error };
+    fn key(chord: KeyChord, phase: KeyPhase) fails { Error };
+    fn text(s: str) fails { Error };
+}
+
+pub layer Live: HostPlatform needs { std.sys.Env, std.sys.Fs, std.sys.Process, MacSys, LinuxX11Sys } {
+    fn probe() -> PermissionReport { probe_host() }
+    fn surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> fails { Error } { list_surfaces(geometry_rev)? }
+    fn capture(surface_id: u32) -> media.FrameBuffer fails { Error } { capture_surface(surface_id)? }
+    fn pointer(
+        kind: protocol.PointerKind,
+        lx: i32,
+        ly: i32,
+        button: protocol.PointerButton,
+        click_count: u8,
+        scroll_dx: i32,
+        scroll_dy: i32,
+    ) fails { Error } {
+        inject_pointer(kind, lx, ly, button, click_count, scroll_dx, scroll_dy)?
+    }
+    fn key(chord: KeyChord, phase: KeyPhase) fails { Error } { inject_key(chord, phase)? }
+    fn text(s: str) fails { Error } { inject_text(s)? }
+}

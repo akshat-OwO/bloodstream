@@ -1,0 +1,296 @@
+namespace platform
+
+extern service LinuxX11Sys {
+    fn open_display(name: Option<std.ffi.CStr>) -> u64 = "XOpenDisplay";
+    fn close_display(dpy: u64) -> i32 = "XCloseDisplay";
+    fn default_screen(dpy: u64) -> i32 = "XDefaultScreen";
+    fn display_width(dpy: u64, scr: i32) -> i32 = "XDisplayWidth";
+    fn display_height(dpy: u64, scr: i32) -> i32 = "XDisplayHeight";
+    fn flush(dpy: u64) -> i32 = "XFlush";
+    fn string_to_keysym(name: std.ffi.CStr) -> u64 = "XStringToKeysym";
+    fn keysym_to_keycode(dpy: u64, sym: u64) -> u8 = "XKeysymToKeycode";
+    fn fake_motion(dpy: u64, screen: i32, x: i32, y: i32, delay: u64) -> i32 = "XTestFakeMotionEvent";
+    fn fake_button(dpy: u64, btn: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeButtonEvent";
+    fn fake_key(dpy: u64, keycode: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeKeyEvent";
+}
+
+fn is_wayland() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("WAYLAND_DISPLAY").is_some()
+}
+
+pub fn linux_probe() -> PermissionReport needs { std.sys.Env, LinuxX11Sys } {
+    if !(std.os.target() is .Linux) {
+        return PermissionReport {
+            os_name: "not-linux",
+            backend_name: "linux",
+            session_active: false,
+            screen_capture_ok: false,
+            input_control_ok: false,
+            notes: [],
+        }
+    }
+    let notes = Vec.new<str>()
+    if is_wayland() {
+        let has_hypr = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        let backend = if has_hypr { "Wayland+Hyprland" } else { "Wayland" }
+        if !has_hypr {
+            notes.push("Wayland detected without Hyprland signature; X11 or portal session required")
+        }
+        return PermissionReport {
+            os_name: "linux",
+            backend_name: backend,
+            session_active: true,
+            screen_capture_ok: has_hypr,
+            input_control_ok: has_hypr,
+            notes: move notes,
+        }
+    }
+    let dpy = LinuxX11Sys.open_display(.None)
+    if dpy == 0 {
+        notes.push("Cannot open X11 DISPLAY; start bloodstreamd inside graphical-session.target")
+        return PermissionReport {
+            os_name: "linux",
+            backend_name: "X11",
+            session_active: false,
+            screen_capture_ok: false,
+            input_control_ok: false,
+            notes: move notes,
+        }
+    }
+    let _ = LinuxX11Sys.close_display(dpy)
+    PermissionReport {
+        os_name: "linux",
+        backend_name: "X11+XTest",
+        session_active: true,
+        screen_capture_ok: true,
+        input_control_ok: true,
+        notes: move notes,
+    }
+}
+
+pub fn linux_list_surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> needs { std.sys.Env, std.sys.Process, LinuxX11Sys } fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
+    if is_wayland() {
+        return hypr_list_surfaces(geometry_rev)?
+    }
+    let dpy = LinuxX11Sys.open_display(.None)
+    if dpy == 0 {
+        fail Error.Suspended { detail: "XOpenDisplay failed; no active X11 graphical session" }
+    }
+    let scr = LinuxX11Sys.default_screen(dpy)
+    let w = std.num.max(1i32, LinuxX11Sys.display_width(dpy, scr)).to_u32()
+    let h = std.num.max(1i32, LinuxX11Sys.display_height(dpy, scr)).to_u32()
+    let _ = LinuxX11Sys.close_display(dpy)
+    [protocol.SurfaceInfo {
+        surface_id: 0,
+        name: "X11-0",
+        kind: protocol.SurfaceKind.Display,
+        primary: true,
+        logical_x: 0,
+        logical_y: 0,
+        logical_w: w,
+        logical_h: h,
+        pixel_w: w,
+        pixel_h: h,
+        scale_milli: 1000,
+        rotation_deg: 0,
+        geometry_rev,
+    }]
+}
+
+fn hypr_list_surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("hyprctl")
+    std.sys.arg(mut cmd, "monitors")
+    std.sys.arg(mut cmd, "-j")
+    std.sys.timeout(mut cmd, 3000000000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "hyprctl failed" },
+        std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "hyprctl exited non-zero" },
+    }
+    let root = std.json.Cursor.new(out.stdout)
+    let res = Vec.new<protocol.SurfaceInfo>()
+    let cur = root
+    loop {
+        let el_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => fail Error.CaptureFailed { detail: "bad hyprctl monitors JSON" },
+        }
+        let .Some(m) = el_opt else { break () }
+        let id = (m.u64_or("id", 0) catch { std.json.Bad { .. } => 0 }).to_u32()
+        let name = m.str_or("name", "display") catch { std.json.Bad { .. } => "display" }
+        let pw = (m.u64_or("width", 1920) catch { std.json.Bad { .. } => 1920 }).to_u32()
+        let ph = (m.u64_or("height", 1080) catch { std.json.Bad { .. } => 1080 }).to_u32()
+        let lx = (m.i64_or("x", 0) catch { std.json.Bad { .. } => 0 }).to_i32()
+        let ly = (m.i64_or("y", 0) catch { std.json.Bad { .. } => 0 }).to_i32()
+        let scale_f = m.f64_or("scale", 1.0) catch { std.json.Bad { .. } => 1.0 }
+        let scale_milli = std.num.max(1000u32, (scale_f * 1000.0 + 0.5).to_u64().to_u32())
+        let lw = std.num.max(1u32, ((pw.to_u64() * 1000) / scale_milli.to_u64()).to_u32())
+        let lh = std.num.max(1u32, ((ph.to_u64() * 1000) / scale_milli.to_u64()).to_u32())
+        let focused = m.bool_or("focused", false) catch { std.json.Bad { .. } => false }
+        res.push(protocol.SurfaceInfo {
+            surface_id: id,
+            name,
+            kind: protocol.SurfaceKind.Display,
+            primary: focused || res.is_empty(),
+            logical_x: lx,
+            logical_y: ly,
+            logical_w: lw,
+            logical_h: lh,
+            pixel_w: pw,
+            pixel_h: ph,
+            scale_milli,
+            rotation_deg: 0,
+            geometry_rev,
+        })
+    }
+    if res.is_empty() {
+        fail Error.SurfaceNotFound
+    }
+    res
+}
+
+pub fn linux_capture_surface(_surface_id: u32) -> media.FrameBuffer needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
+    let cmd = if is_wayland() {
+        let c = std.sys.command("grim")
+        std.sys.arg(mut c, "-t")
+        std.sys.arg(mut c, "png")
+        std.sys.arg(mut c, "-")
+        c
+    } else {
+        let c = std.sys.command("import")
+        std.sys.arg(mut c, "-window")
+        std.sys.arg(mut c, "root")
+        std.sys.arg(mut c, "png:-")
+        c
+    }
+    std.sys.timeout(mut cmd, 4000000000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.Suspended { detail: "capture timed out (display may be asleep/DPMS off)" },
+        std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "linux capture tool exited non-zero" },
+    }
+    if out.stdout.is_empty() {
+        fail Error.Suspended { detail: "capture returned empty frame (display may be asleep)" }
+    }
+    media.decode_frame(out.stdout) catch {
+        media.Error.InvalidDimensions => fail Error.CaptureFailed { detail: "invalid PNG dimensions" },
+        media.Error.InvalidCrop => fail Error.CaptureFailed { detail: "invalid PNG crop" },
+        media.Error.CodecFailed => fail Error.CaptureFailed { detail: "failed to decode linux PNG" },
+        media.Error.TooLarge => fail Error.CaptureFailed { detail: "linux PNG exceeded limit" },
+    }
+}
+
+pub fn linux_inject_pointer(
+    kind: protocol.PointerKind,
+    lx: i32,
+    ly: i32,
+    button: protocol.PointerButton,
+    click_count: u8,
+    _scroll_dx: i32,
+    scroll_dy: i32,
+) needs { std.sys.Env, std.sys.Process, LinuxX11Sys } fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
+    if is_wayland() {
+        let cmd = std.sys.command("hyprctl")
+        std.sys.arg(mut cmd, "dispatch")
+        std.sys.arg(mut cmd, "movecursor")
+        std.sys.arg(mut cmd, "$lx")
+        std.sys.arg(mut cmd, "$ly")
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail Error.InputFailed { detail: "hyprctl movecursor failed" },
+            std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "hyprctl movecursor non-zero" },
+        }
+        return
+    }
+    let dpy = LinuxX11Sys.open_display(.None)
+    if dpy == 0 { fail Error.Suspended { detail: "XOpenDisplay failed" } }
+    defer { let _ = LinuxX11Sys.close_display(dpy) }
+
+    let btn_num: u32 = match button {
+        protocol.PointerButton.Right => 3,
+        protocol.PointerButton.Middle => 2,
+        _ => 1,
+    }
+    let _ = LinuxX11Sys.fake_motion(dpy, -1, lx, ly, 0)
+    match kind {
+        protocol.PointerKind.Move => {},
+        protocol.PointerKind.Down => { let _ = LinuxX11Sys.fake_button(dpy, btn_num, 1, 0) },
+        protocol.PointerKind.Up => { let _ = LinuxX11Sys.fake_button(dpy, btn_num, 0, 0) },
+        protocol.PointerKind.Click => {
+            let n = std.num.clamp(click_count, 1, 3)
+            for _i in 0..n {
+                let _ = LinuxX11Sys.fake_button(dpy, btn_num, 1, 0)
+                let _ = LinuxX11Sys.fake_button(dpy, btn_num, 0, 0)
+            }
+        },
+        protocol.PointerKind.Scroll => {
+            let sbtn: u32 = if scroll_dy >= 0 { 4 } else { 5 }
+            let _ = LinuxX11Sys.fake_button(dpy, sbtn, 1, 0)
+            let _ = LinuxX11Sys.fake_button(dpy, sbtn, 0, 0)
+        },
+    }
+    let _ = LinuxX11Sys.flush(dpy)
+}
+
+pub fn linux_inject_key(chord: KeyChord, phase: KeyPhase) needs { std.sys.Env, std.sys.Process, LinuxX11Sys } fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
+    if is_wayland() {
+        let cmd = std.sys.command("wtype")
+        if chord.ctrl { std.sys.arg(mut cmd, "-M"); std.sys.arg(mut cmd, "ctrl") }
+        if chord.shift { std.sys.arg(mut cmd, "-M"); std.sys.arg(mut cmd, "shift") }
+        if chord.alt { std.sys.arg(mut cmd, "-M"); std.sys.arg(mut cmd, "alt") }
+        if chord.meta { std.sys.arg(mut cmd, "-M"); std.sys.arg(mut cmd, "logo") }
+        std.sys.arg(mut cmd, "-k")
+        std.sys.arg(mut cmd, x11_key_name(chord.x11_name_code))
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail Error.InputFailed { detail: "wtype failed" },
+            std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "wtype exited non-zero" },
+        }
+        return
+    }
+    let dpy = LinuxX11Sys.open_display(.None)
+    if dpy == 0 { fail Error.Suspended { detail: "XOpenDisplay failed" } }
+    defer { let _ = LinuxX11Sys.close_display(dpy) }
+
+    provide { std.mem.Arena } {
+        let kname = x11_key_name(chord.x11_name_code)
+        let cstr = std.ffi.CStr.from_str(kname) catch {
+            std.Malformed { .. } => fail Error.InputFailed { detail: "invalid key name" },
+        }
+        let sym = LinuxX11Sys.string_to_keysym(cstr)
+        let kc = LinuxX11Sys.keysym_to_keycode(dpy, sym).to_u32()
+        if kc == 0 { fail Error.InputFailed { detail: "unknown X11 keysym $kname" } }
+        let send_down = phase == KeyPhase.Press || phase == KeyPhase.Down
+        let send_up = phase == KeyPhase.Press || phase == KeyPhase.Up
+        if send_down { let _ = LinuxX11Sys.fake_key(dpy, kc, 1, 0) }
+        if send_up { let _ = LinuxX11Sys.fake_key(dpy, kc, 0, 0) }
+        let _ = LinuxX11Sys.flush(dpy)
+    }
+}
+
+pub fn linux_inject_text(text: str) needs { std.sys.Process } fails { Error } {
+    if !(std.os.target() is .Linux) { fail Error.UnsupportedOs }
+    let cmd = std.sys.command("wtype")
+    std.sys.arg(mut cmd, text)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.InputFailed { detail: "wtype text injection failed" },
+        std.sys.Nonzero { .. } => fail Error.InputFailed { detail: "wtype text exited non-zero" },
+    }
+}
+
+fn x11_key_name(code: u8) -> str {
+    match code {
+        KEY_RETURN => "Return",
+        KEY_TAB => "Tab",
+        KEY_SPACE => "space",
+        KEY_ESCAPE => "Escape",
+        KEY_BACKSPACE => "BackSpace",
+        KEY_LEFT => "Left",
+        KEY_RIGHT => "Right",
+        KEY_DOWN => "Down",
+        KEY_UP => "Up",
+        _ => {
+            let b: [u8; 1] = [code]
+            std.text.from_utf8_slice(b) catch { std.Malformed { .. } => "space" }
+        },
+    }
+}

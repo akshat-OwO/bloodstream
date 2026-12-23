@@ -1,0 +1,253 @@
+namespace platform
+
+@repr(C) @derive(Copy)
+pub struct CGPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+@repr(C) @derive(Copy)
+pub struct CGSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+@repr(C) @derive(Copy)
+pub struct CGRect {
+    pub origin: CGPoint,
+    pub size: CGSize,
+}
+
+extern service MacSys {
+    fn preflight_screen_capture() -> bool = "CGPreflightScreenCaptureAccess";
+    fn is_ax_trusted() -> bool = "AXIsProcessTrusted";
+    fn main_display_id() -> u32 = "CGMainDisplayID";
+    fn display_bounds(display: u32) -> CGRect = "CGDisplayBounds";
+    fn copy_display_mode(display: u32) -> u64 = "CGDisplayCopyDisplayMode";
+    fn mode_pixel_width(mode: u64) -> u64 = "CGDisplayModeGetPixelWidth";
+    fn mode_pixel_height(mode: u64) -> u64 = "CGDisplayModeGetPixelHeight";
+    fn mode_release(mode: u64) = "CGDisplayModeRelease";
+    fn create_mouse_event(src: u64, ev_type: u32, move pos: CGPoint, btn: u32) -> u64 = "CGEventCreateMouseEvent";
+    fn create_scroll_event(src: u64, units: u32, wheel_count: u32, wheel1: i32, wheel2: i32) -> u64 = "CGEventCreateScrollWheelEvent";
+    fn create_key_event(src: u64, keycode: u16, key_down: bool) -> u64 = "CGEventCreateKeyboardEvent";
+    fn set_event_flags(ev: u64, flags: u64) = "CGEventSetFlags";
+    fn set_unicode_string(ev: u64, len: u64, @ptr utf16: [u16]) = "CGEventKeyboardSetUnicodeString";
+    fn post_event(tap: u32, ev: u64) = "CGEventPost";
+    fn cf_release(obj: u64) = "CFRelease";
+}
+
+// CoreGraphics event type constants
+const CG_LEFT_DOWN: u32 = 1
+const CG_LEFT_UP: u32 = 2
+const CG_RIGHT_DOWN: u32 = 3
+const CG_RIGHT_UP: u32 = 4
+const CG_MOUSE_MOVED: u32 = 5
+const CG_OTHER_DOWN: u32 = 25
+const CG_OTHER_UP: u32 = 26
+
+const CG_FLAG_SHIFT: u64 = 131072
+const CG_FLAG_CTRL: u64 = 262144
+const CG_FLAG_ALT: u64 = 524288
+const CG_FLAG_META: u64 = 1048576
+
+pub fn mac_probe() -> PermissionReport needs { MacSys } {
+    if !(std.os.target() is .MacOs) {
+        return PermissionReport {
+            os_name: "not-macos",
+            backend_name: "macos",
+            session_active: false,
+            screen_capture_ok: false,
+            input_control_ok: false,
+            notes: [],
+        }
+    }
+    let cap_ok = MacSys.preflight_screen_capture()
+    let ax_ok = MacSys.is_ax_trusted()
+    let notes = Vec.new<str>()
+    if !cap_ok {
+        notes.push("Grant Screen Recording in System Settings -> Privacy & Security -> Screen & System Audio Recording")
+    }
+    if !ax_ok {
+        notes.push("Grant Accessibility in System Settings -> Privacy & Security -> Accessibility")
+    }
+    PermissionReport {
+        os_name: "macos",
+        backend_name: "CoreGraphics+ScreenCaptureKit",
+        session_active: true,
+        screen_capture_ok: cap_ok,
+        input_control_ok: ax_ok,
+        notes: move notes,
+    }
+}
+
+pub fn mac_list_surfaces(geometry_rev: u64) -> Vec<protocol.SurfaceInfo> needs { MacSys } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.UnsupportedOs }
+    let id = MacSys.main_display_id()
+    let bounds = MacSys.display_bounds(id)
+    let lw = std.num.max(1u32, bounds.size.width.to_u64().to_u32())
+    let lh = std.num.max(1u32, bounds.size.height.to_u64().to_u32())
+    let pw = lw
+    let ph = lh
+    let mode = MacSys.copy_display_mode(id)
+    if mode != 0 {
+        let mw = MacSys.mode_pixel_width(mode)
+        let mh = MacSys.mode_pixel_height(mode)
+        MacSys.mode_release(mode)
+        if mw > 0 && mh > 0 {
+            pw = mw.to_u32()
+            ph = mh.to_u32()
+        }
+    }
+    let scale_milli: u32 = ((pw.to_u64() * 1000) / lw.to_u64()).to_u32()
+    let surf = protocol.SurfaceInfo {
+        surface_id: id,
+        name: "main",
+        kind: protocol.SurfaceKind.Display,
+        primary: true,
+        logical_x: bounds.origin.x.to_i64().to_i32(),
+        logical_y: bounds.origin.y.to_i64().to_i32(),
+        logical_w: lw,
+        logical_h: lh,
+        pixel_w: pw,
+        pixel_h: ph,
+        scale_milli: std.num.max(1000u32, scale_milli),
+        rotation_deg: 0,
+        geometry_rev,
+    }
+    [move surf]
+}
+
+pub fn mac_capture_surface(_surface_id: u32) -> media.FrameBuffer needs { std.sys.Fs, std.sys.Process, MacSys } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.UnsupportedOs }
+    if !MacSys.preflight_screen_capture() {
+        fail Error.PermissionDenied { detail: "macOS Screen Recording permission not granted" }
+    }
+    let tmp_path = "/tmp/bloodstream_mac_cap.png"
+    let cmd = std.sys.command("/usr/sbin/screencapture")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "png")
+    std.sys.arg(mut cmd, tmp_path)
+    std.sys.timeout(mut cmd, 5000000000) // 5s bounded capture timeout
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "failed to invoke screencapture" },
+        std.sys.Nonzero { .. } => fail Error.CaptureFailed { detail: "screencapture exited non-zero" },
+    }
+    let png = std.sys.Fs.read(tmp_path) catch {
+        std.sys.IoError { .. } => fail Error.CaptureFailed { detail: "failed to read captured PNG" },
+    }
+    media.decode_frame(png) catch {
+        media.Error.InvalidDimensions => fail Error.CaptureFailed { detail: "captured PNG dimensions invalid" },
+        media.Error.InvalidCrop => fail Error.CaptureFailed { detail: "captured PNG crop invalid" },
+        media.Error.CodecFailed => fail Error.CaptureFailed { detail: "failed to decode captured PNG" },
+        media.Error.TooLarge => fail Error.CaptureFailed { detail: "captured PNG too large" },
+    }
+}
+
+fn post_mouse(ev_type: u32, pos: CGPoint, btn: u32) needs { MacSys } fails { Error } {
+    let ev = MacSys.create_mouse_event(0, ev_type, move pos, btn)
+    if ev == 0 {
+        fail Error.InputFailed { detail: "CGEventCreateMouseEvent returned NULL" }
+    }
+    MacSys.post_event(0, ev)
+    MacSys.cf_release(ev)
+}
+
+pub fn mac_inject_pointer(
+    kind: protocol.PointerKind,
+    lx: i32,
+    ly: i32,
+    button: protocol.PointerButton,
+    click_count: u8,
+    scroll_dx: i32,
+    scroll_dy: i32,
+) needs { MacSys } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.UnsupportedOs }
+    if !MacSys.is_ax_trusted() {
+        fail Error.PermissionDenied { detail: "macOS Accessibility permission not granted" }
+    }
+    let pt = CGPoint { x: lx.to_f64(), y: ly.to_f64() }
+    let (down_ty, up_ty, btn_num) = match button {
+        protocol.PointerButton.Right => (CG_RIGHT_DOWN, CG_RIGHT_UP, 1u32),
+        protocol.PointerButton.Middle => (CG_OTHER_DOWN, CG_OTHER_UP, 2u32),
+        _ => (CG_LEFT_DOWN, CG_LEFT_UP, 0u32),
+    }
+    match kind {
+        protocol.PointerKind.Move => post_mouse(CG_MOUSE_MOVED, pt, 0)?,
+        protocol.PointerKind.Down => post_mouse(down_ty, pt, btn_num)?,
+        protocol.PointerKind.Up => post_mouse(up_ty, pt, btn_num)?,
+        protocol.PointerKind.Click => {
+            let n = std.num.clamp(click_count, 1, 3)
+            for _i in 0..n {
+                post_mouse(down_ty, pt, btn_num)?
+                post_mouse(up_ty, pt, btn_num)?
+            }
+        },
+        protocol.PointerKind.Scroll => {
+            post_mouse(CG_MOUSE_MOVED, pt, 0)?
+            let ev = MacSys.create_scroll_event(0, 0, 2, scroll_dy, scroll_dx)
+            if ev == 0 { fail Error.InputFailed { detail: "CGEventCreateScrollWheelEvent returned NULL" } }
+            MacSys.post_event(0, ev)
+            MacSys.cf_release(ev)
+        },
+    }
+}
+
+pub fn mac_inject_key(chord: KeyChord, phase: KeyPhase) needs { MacSys } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.UnsupportedOs }
+    if !MacSys.is_ax_trusted() {
+        fail Error.PermissionDenied { detail: "macOS Accessibility permission not granted" }
+    }
+    let flags: u64 = 0
+    if chord.shift { flags = flags | CG_FLAG_SHIFT }
+    if chord.ctrl { flags = flags | CG_FLAG_CTRL }
+    if chord.alt { flags = flags | CG_FLAG_ALT }
+    if chord.meta { flags = flags | CG_FLAG_META }
+    let send_down = phase == KeyPhase.Press || phase == KeyPhase.Down
+    let send_up = phase == KeyPhase.Press || phase == KeyPhase.Up
+    if send_down {
+        let ev = MacSys.create_key_event(0, chord.mac_keycode, true)
+        if ev == 0 { fail Error.InputFailed { detail: "CGEventCreateKeyboardEvent(down) failed" } }
+        if flags != 0 { MacSys.set_event_flags(ev, flags) }
+        MacSys.post_event(0, ev)
+        MacSys.cf_release(ev)
+    }
+    if send_up {
+        let ev = MacSys.create_key_event(0, chord.mac_keycode, false)
+        if ev == 0 { fail Error.InputFailed { detail: "CGEventCreateKeyboardEvent(up) failed" } }
+        if flags != 0 { MacSys.set_event_flags(ev, flags) }
+        MacSys.post_event(0, ev)
+        MacSys.cf_release(ev)
+    }
+}
+
+pub fn mac_inject_text(text: str) needs { MacSys } fails { Error } {
+    if !(std.os.target() is .MacOs) { fail Error.UnsupportedOs }
+    if !MacSys.is_ax_trusted() {
+        fail Error.PermissionDenied { detail: "macOS Accessibility permission not granted" }
+    }
+    for ch in text.chars() {
+        let u16s: [u16; 2] = [0u16; 2]
+        let count: u64 = if ch <= 65535 {
+            u16s[0] = ch.to_u16()
+            1
+        } else {
+            let v = ch - 65536
+            u16s[0] = (55296 + (v >> 10)).to_u16()
+            u16s[1] = (56320 + (v & 1023)).to_u16()
+            2
+        }
+        let down_ev = MacSys.create_key_event(0, 0, true)
+        if down_ev == 0 { fail Error.InputFailed { detail: "unicode key down failed" } }
+        MacSys.set_unicode_string(down_ev, count, u16s)
+        MacSys.post_event(0, down_ev)
+        MacSys.cf_release(down_ev)
+
+        let up_ev = MacSys.create_key_event(0, 0, false)
+        if up_ev != 0 {
+            MacSys.set_unicode_string(up_ev, count, u16s)
+            MacSys.post_event(0, up_ev)
+            MacSys.cf_release(up_ev)
+        }
+    }
+}

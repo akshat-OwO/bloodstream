@@ -1,0 +1,29 @@
+namespace platform
+
+test "key chord parsing handles modifiers and special keys" {
+    let c1 = parse_key_chord("Meta+Shift+S")?
+    assert c1.meta && c1.shift && !c1.ctrl && !c1.alt
+    assert c1.mac_keycode == 1
+
+    let c2 = parse_key_chord("Ctrl+Return")?
+    assert c2.ctrl && !c2.meta
+    assert c2.mac_keycode == 36
+    assert c2.x11_name_code == KEY_RETURN
+
+    assert (try parse_key_chord("")).is_err()
+    assert (try parse_key_chord("Meta+NotARealKey")).is_err()
+}
+
+test "phase 0 gate G0.3/G0.4: live macOS probe and Retina surface geometry" {
+    provide { std.sys.Host, MacSys, LinuxX11Sys } {
+        let rep = probe_host()
+        assert rep.os_name == "macos" || rep.os_name == "linux"
+        if rep.os_name == "macos" {
+            let surfs = list_surfaces(1)?
+            assert surfs.len() >= 1
+            assert surfs[0].logical_w > 0 && surfs[0].logical_h > 0
+            assert surfs[0].pixel_w >= surfs[0].logical_w
+            assert surfs[0].scale_milli >= 1000
+        }
+    }
+}

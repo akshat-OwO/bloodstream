@@ -4,6 +4,7 @@ Workspace {
         "pkg/security",
         "pkg/tailscale",
         "pkg/media",
+        "pkg/platform",
     ]
     toolchain: "0.0.19"
 }
