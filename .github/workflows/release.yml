@@ -96,9 +96,9 @@ jobs:
 
       - name: Install Blood 0.0.20 and fetch locked dependencies
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          rm -f install.sh
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
+          rm -f /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" pkg fetch
 
